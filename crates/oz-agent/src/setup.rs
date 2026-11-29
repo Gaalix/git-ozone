@@ -424,31 +424,28 @@ fn has_prefix_env(env: &BTreeMap<String, String>, prefix: &str) -> bool {
 
 /// Compact, high-signal always-on rule body for `AGENTS.md`, Cursor `.mdc`, and Windsurf rules.
 ///
-/// Designed for progressive disclosure: keeps per-turn context lean with critical Git-vs-Ozone
-/// behavioral differences, a concise command map, and pointers to `SKILL.md` / `oz <cmd> --help`.
+/// Designed for progressive disclosure: keeps per-turn context lean with Ozone's core commit,
+/// undo, workspace, and integration primitives, `oz git` mutation fallback, global flags, and
+/// pointers to `SKILL.md` / `oz <cmd> --help`.
 #[must_use]
 pub(crate) fn render_ozone_rule_body() -> &'static str {
     "\
 # Ozone (`oz`) Guidelines
 
-Prefer `oz` over raw `git` and `gh` (`pr`/`issue`/`release`/`run`) in any Git repository. Target any repo directly with top-level `oz -C <dir> <cmd>` (before the subcommand, or global `--directory <dir>`).
+Use `oz` for commits, isolated workspaces, `< 10 ms` undo, and multi-workspace integration in any Git repository. Read-only `git`, `rg`, and `gh` commands can run freely whenever convenient.
 
-## Key Rules vs. Git
-- **Stage-free commits:** `oz commit` includes untracked files automatically (no `git add`); use `--pick f1 h2a` / `--exclude f3` for partial commits and `--amend [--no-edit]` to amend while preserving `Change-Id:`.
-- **Clean commit messages:** AI provenance (`[AI:...]`) is stored strictly in local `refs/notes/ai` git notes, NEVER in commit messages (`oz log --no-notes` hides badges; `oz blame <path>` shows line-level human vs. AI attribution).
-- **Regex & grep ergonomics:** `oz grep` uses Rust/ERE regex (`a|b`), not Git BRE (`a\\|b`), accepts positional paths without `--`, supports `-c`/`--count`, `-A`/`-B`/`-C`, `--limit`/`-m`/`--max-per-file`, `-E`/`-H`, and applies a smart `--agent` default cap of 100 matches (pass `--limit 0` for all).
-- **OpLog-reversible undo:** Inspect `op_...` IDs with `oz oplog [-n N]` or `oz undo --list`, and rewind mutations in `< 10 ms` with `oz undo [OP_ID | --steps N]` / `oz redo`. Never run destructive `git reset --hard` or `git checkout -- .`.
-- **OpLog-safe Git fallback:** For any Git command without a native `oz` equivalent, run `oz git <cmd>` (never raw `git`) so mutations stay OpLog-recorded and reversible.
-- **Non-interactive agent mode & paging:** Pass `--agent` or set `OZ_AGENT=1` (or `--json` for the canonical `oz.v1` envelope) to guarantee zero prompts, zero `$EDITOR`, and zero pagers; global `--no-pager` / `-P` also disables paging anywhere.
+## Core Primitives
+- **Inspect IDs:** `oz status [--hunks]` and `oz diff [targets]` emit deterministic file (`f1`) and hunk (`h1a`) IDs for targeted diffs and partial commits.
+- **Stage-free commits:** `oz commit -m \"...\" [--pick f1 h2a | --exclude f3 | --amend --no-edit | -S]` includes untracked files automatically (no `git add`) and preserves `Change-Id:` on `--amend`.
+- **Clean provenance:** AI attribution lives strictly in local `refs/notes/ai` git notes (never commit messages); inspect with `oz blame <path>`.
+- **MVCC undo & checkpoints:** `oz undo [--list | OP_ID | --steps N]` / `oz oplog [-n N]` / `oz redo` rewind mutations in `< 10 ms`. Never run destructive `git reset --hard` or `git checkout -- .`; run `oz checkpoint --quiet` before bulk shell scripts.
+- **Workspaces & integration:** `oz ws spawn|list|rm|gc`, `oz radar`, `oz integrate <ws...> --into main --verify \"<cmd>\"`, and `oz resolve` manage warm-cached CoW workspaces, overlap detection, and atomic verification merges.
 
-## Command Map
-- **Inspect:** `oz status [--hunks]`, `oz diff [A..B] [--stat] [--line-numbers] [--exclude <pat>]`, `oz log --oneline -n 10 [REV...] [<paths...>] [--decorate[=short|full|auto|no]|--no-decorate] [--abbrev-commit]`, `oz show <rev>|<rev>:<path> [--lines 1..50]`, `oz grep <pat> [<rev>] [<paths...>] [-c] [-A/-B/-C N] [--limit N|-m N] [-E] [-H]`, `oz blame <path>`, `oz branch [-a|-r]`, `oz rev-parse`.
-- **Commit & Undo:** `oz commit -m \"...\" [--pick|--exclude|--amend|--no-edit|-S|--force|--allow-out-of-scope]`, `oz restore <path|f1> [--source <rev>] [--remove-untracked]`, `oz checkpoint --quiet`, `oz oplog [-n N]`, `oz undo [--list | OP_ID | --steps N]`, `oz redo`, `oz stash`, `oz switch`, `oz merge`.
-- **Workspaces, Stacks & Sync:** `oz ws spawn|list|rm|gc`, `oz radar`, `oz integrate <ws...> --into main --verify \"<cmd>\"`, `oz resolve <c1|--all> --take ours|theirs|base [--continue]`, `oz stack status|rebase`, `oz sync [--push]`.
-- **GitHub PR / Issue / Release / CI:** `oz pr create|edit|list|status|view|comments|reply|resolve|diff|read|review|stack`, `oz issue view|list|comment`, `oz release list|view|create|edit`, `oz ci [--watch|--runs|--pr <ids>|--workflow <W> --rev <rev>|--job <id>] [--json]`, `oz push [-u] [origin <tag|branch>] [--force-with-lease] [--watch [--workflow <W>]] [--json]`.
-- **Diagnostics & Fallback:** `oz doctor`, `oz fsck [--repair]`, `oz gc`, `oz git <cmd>`.
+## Mutations & Global Flags
+- **Mutating Git fallback:** Use `oz git <cmd>` for non-native mutating Git commands so mutations stay OpLog-reversible (read-only `git`/`rg` need no wrapper).
+- **Global flags:** Pass top-level `oz -C <dir> <cmd>` (before the subcommand, or `--directory <dir>`) to target any repo; use `--json` (`oz.v1`), `--agent` / `OZ_AGENT=1`, and `--no-pager` / `-P`.
 
-For multi-step workflows (conflict resolution in `../<repo>.oz/_integrate`, workspace lifecycle, stacked PR sync, release management, CI log drill-down, and `oz.v1` JSON schema), read the `oz` skill (`SKILL.md`) or run `oz <cmd> --help`.
+For multi-step workflows (GitHub PR review/threads/stacks, `oz ci`, `oz sync`, `oz release`, rev-scoped `oz grep`, and `_integrate` conflict resolution), read the on-demand `oz` skill (`SKILL.md`) or run `oz <cmd> --help`.
 "
 }
 
@@ -458,7 +455,7 @@ pub(crate) fn render_ozone_workflow_body() -> &'static str {
     "\
 # Ozone (`oz`) Agent Workflow Guide
 
-Ozone is a pure-Rust colocated Git client (`.git/ozone/`) with deterministic `[f1]` / `h1a` IDs, an `< 10 ms` MVCC OpLog (`oz oplog` / `oz checkpoint` / `oz undo` / `oz redo`), warm-cached CoW workspaces, native GitHub PR/issue/release/CI commands, and an OpLog-safe `oz git` shim.
+Ozone is a pure-Rust colocated Git client (`.git/ozone/`) with deterministic `[f1]` / `h1a` IDs, an `< 10 ms` MVCC OpLog (`oz oplog` / `oz checkpoint` / `oz undo` / `oz redo`), warm-cached CoW workspaces, native GitHub PR/issue/release/CI commands, and an OpLog-safe `oz git` shim for mutating Git fallbacks. Reach for `oz` for stage-free commits, undo/checkpoints, workspaces, atomic integration, and the multi-step workflows below; familiar read-only `git`, `rg`, and `gh` commands can run freely whenever convenient.
 
 > **Targeting Repositories & Paging:** Pass top-level `oz -C <dir> <cmd>` (before the subcommand, or global `--directory <dir>`) to target any repository without `cd <dir> && ...`. Pass global `--no-pager` / `-P` to disable paging anywhere, and add `--json` for the canonical `oz.v1` envelope.
 
@@ -489,7 +486,7 @@ Ozone is a pure-Rust colocated Git client (`.git/ozone/`) with deterministic `[f
 - **Checkpoints:** Run `oz checkpoint --quiet` (or `-m \"before script\"`) before destructive bulk shell scripts to capture an `< 10 ms` snapshot.
 - **Inspect OpLog entries:** Run `oz oplog [-n|--limit <N>] [--json]` or `oz undo --list [-n|--limit <N>] [--json]` (non-destructive) to list recent `op_...` IDs, timestamps, operation kinds, and the undo cursor.
 - **Rewind & reapply:** `oz undo` (last mutation), `oz undo --steps N`, `oz undo <OP_ID>`, and `oz redo`. Never run destructive `git reset --hard` or `git checkout -- .`.
-- **OpLog-safe Git fallback (`oz git <cmd>`):** For any non-native Git command (e.g., `oz git reflog`, `oz git bisect ...`, `oz git rm ...`), invoke `oz git <cmd>` instead of raw `git`. Mutating fallback commands are wrapped in an OpLog transaction so `oz undo` reverses them safely.
+- **OpLog-safe Git fallback (`oz git <cmd>`):** For any non-native mutating Git command (e.g., `oz git rm ...`, `oz git bisect ...`, `oz git submodule ...`), invoke `oz git <cmd>` instead of raw `git` so the mutation is wrapped in an OpLog transaction and reversible via `oz undo` (read-only `git` commands can run freely).
 
 ## 4. Workspaces, Collision Radar & Conflict Resolution
 
@@ -561,14 +558,14 @@ fn render_skill_markdown(skill_name: &str) -> String {
 
 fn render_cursor_mdc() -> String {
     format!(
-        "---\ndescription: Ozone (`oz`) compact always-on rules — stage-free commits, OpLog undo, `oz git` fallback, workspaces, PR/issue/release/CI, and non-interactive agent mode\nglobs:\nalwaysApply: true\n---\n\n{}",
+        "---\ndescription: Ozone (`oz`) lean always-on rules — stage-free commits, OpLog undo, workspaces/integration, `oz git` mutation fallback, and global flags\nglobs:\nalwaysApply: true\n---\n\n{}",
         render_ozone_rule_body()
     )
 }
 
 fn render_windsurf_rule() -> String {
     format!(
-        "---\ntrigger: always_on\ndescription: Ozone (`oz`) compact always-on rules — stage-free commits, OpLog undo, `oz git` fallback, workspaces, PR/issue/release/CI, and non-interactive agent mode\n---\n\n{}",
+        "---\ntrigger: always_on\ndescription: Ozone (`oz`) lean always-on rules — stage-free commits, OpLog undo, workspaces/integration, `oz git` mutation fallback, and global flags\n---\n\n{}",
         render_ozone_rule_body()
     )
 }
@@ -954,14 +951,18 @@ mod tests {
         assert!(claude_skill.contains("--max-per-file"));
         assert!(claude_skill.contains("--decorate"));
 
-        // Verify Cursor .mdc frontmatter and Antigravity YAML frontmatter.
+        // Verify Cursor .mdc frontmatter and lean rule content, plus Antigravity YAML frontmatter.
         let cursor_mdc =
             fs::read_to_string(dir.path().join(".cursor/rules/oz.mdc")).expect("read mdc");
         assert!(cursor_mdc.starts_with("---\ndescription:"));
         assert!(cursor_mdc.contains("alwaysApply: true"));
-        assert!(cursor_mdc.contains("oz release list|view|create|edit"));
+        assert!(cursor_mdc.contains("oz commit"));
+        assert!(cursor_mdc.contains("oz undo"));
+        assert!(cursor_mdc.contains("oz integrate"));
+        assert!(cursor_mdc.contains("oz git <cmd>"));
         assert!(cursor_mdc.contains("--no-pager"));
-        assert!(cursor_mdc.contains("--workflow <W>"));
+        assert!(cursor_mdc.contains("SKILL.md"));
+        assert!(!cursor_mdc.contains("Prefer `oz` over raw"));
 
         let agy_skill =
             fs::read_to_string(dir.path().join(".agent/skills/oz/SKILL.md")).expect("read agy");

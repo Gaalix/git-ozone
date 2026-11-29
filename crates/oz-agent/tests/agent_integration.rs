@@ -260,7 +260,9 @@ fn progressive_disclosure_separates_compact_rules_from_comprehensive_skills() {
     assert!(cursor_rule.len() * 2 < claude_skill.len());
     assert!(windsurf_rule.len() * 2 < claude_skill.len());
 
-    // Always-on rules carry key behavioral differences, concise command map, and pointer to SKILL.md.
+    // Always-on rules stay lean (~12-15 non-empty lines) and focus on core primitives,
+    // mutating fallback, global flags, and the pointer to SKILL.md without forcing `oz` over
+    // read-only `git`/`rg`/`gh`.
     for (name, rule) in [
         ("AGENTS.md", &agents_md),
         (".cursor/rules/oz.mdc", &cursor_rule),
@@ -268,14 +270,24 @@ fn progressive_disclosure_separates_compact_rules_from_comprehensive_skills() {
     ] {
         for required in [
             "oz -C <dir>",
+            "oz status",
+            "oz diff",
             "untracked files automatically",
             "refs/notes/ai",
-            "Rust/ERE regex",
             "oz oplog",
-            "oz undo --list",
+            "oz undo",
+            "oz redo",
+            "oz checkpoint --quiet",
+            "git reset --hard",
+            "oz ws spawn|list|rm|gc",
+            "oz radar",
+            "oz integrate",
+            "oz resolve",
             "oz git <cmd>",
+            "--json",
             "--agent",
             "OZ_AGENT=1",
+            "--no-pager",
             "SKILL.md",
             "oz <cmd> --help",
         ] {
@@ -284,6 +296,10 @@ fn progressive_disclosure_separates_compact_rules_from_comprehensive_skills() {
                 "expected {name} rule to contain {required:?}"
             );
         }
+        assert!(
+            !rule.contains("Prefer `oz` over raw"),
+            "expected {name} rule not to mandate replacing read-only git/rg/gh"
+        );
     }
 
     // On-demand SKILL.md covers all rich multi-step workflows and capabilities.
