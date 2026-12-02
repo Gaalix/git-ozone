@@ -1014,9 +1014,11 @@ mod tests {
         assert!(meta.targets.is_empty());
         assert_eq!(meta.warnings.len(), 1);
         assert!(meta.warnings[0].contains("skipped warm baseline capture of 'target'"));
-        assert!(!ozone_dir
-            .join("baselines/1111111111111111111111111111111111111111/root/target")
-            .exists());
+        assert!(
+            !ozone_dir
+                .join("baselines/1111111111111111111111111111111111111111/root/target")
+                .exists()
+        );
     }
 
     #[test]

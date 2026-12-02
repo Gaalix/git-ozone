@@ -255,7 +255,12 @@ pub struct RadarArgs {
     #[arg(long, alias = "against", value_name = "REV")]
     pub base: Option<String>,
     /// Arbitrary branches, remote refs, or revisions to check N-way against `--base`/`--against` (comma-separated or repeated).
-    #[arg(long = "branches", alias = "branch", value_delimiter = ',', value_name = "REV")]
+    #[arg(
+        long = "branches",
+        alias = "branch",
+        value_delimiter = ',',
+        value_name = "REV"
+    )]
     pub branches: Vec<String>,
     /// Exclude branch-diverged commits and scan only uncommitted working-tree edits.
     #[arg(long)]

@@ -313,7 +313,12 @@ impl OzoneConfig {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join(".config").join("ozone").join("config.toml"))
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("ozone")
+                    .join("config.toml")
+            })
     }
 
     /// Loads configuration with precedence:
@@ -356,7 +361,11 @@ impl OzoneConfig {
             let content = std::fs::read_to_string(path)?;
             cfg.apply_toml_str(&content, path)?;
         }
-        cfg.validate(local_config_path.or(repo_config_path).or(global_config_path))?;
+        cfg.validate(
+            local_config_path
+                .or(repo_config_path)
+                .or(global_config_path),
+        )?;
         Ok(cfg)
     }
 

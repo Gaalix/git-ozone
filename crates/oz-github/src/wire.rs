@@ -1085,19 +1085,22 @@ fn push_refs_blocking(
 
     // 3a. Enforce configured `[guardrails]` commit message regex patterns across all outgoing commits
     // BEFORE running pre-push hooks or generating packfiles (unless --no-verify).
-    if !no_verify && !repo.config.guardrails.effective_commit_message_patterns().is_empty() {
+    if !no_verify
+        && !repo
+            .config
+            .guardrails
+            .effective_commit_message_patterns()
+            .is_empty()
+    {
         let wanted: Vec<ObjectId> = push_specs
             .iter()
             .filter(|s| !s.is_delete && !s.new_oid.is_null())
             .map(|s| s.new_oid)
             .collect();
         let remote_known: Vec<ObjectId> = advertised_tips.values().copied().collect();
-        if let Err(err) = check_outgoing_commit_message_guardrails(
-            repo,
-            &gix_repo,
-            &wanted,
-            &remote_known,
-        ) {
+        if let Err(err) =
+            check_outgoing_commit_message_guardrails(repo, &gix_repo, &wanted, &remote_known)
+        {
             send_graceful_flush(&mut transport);
             return Err(err);
         }

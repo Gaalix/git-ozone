@@ -92,13 +92,8 @@ pub fn scan_radar(repo: &OzoneRepo, opts: &RadarOptions) -> Result<RadarReport> 
         Some((_, id)) => Some(id),
         None if opts.base_branch.is_some() => {
             return Err(OzError::InvalidUsage {
-                message: format!(
-                    "base revision '{base_branch}' could not be resolved to a commit"
-                ),
-                recovery: vec![
-                    "oz fetch".to_string(),
-                    "oz radar --base main".to_string(),
-                ],
+                message: format!("base revision '{base_branch}' could not be resolved to a commit"),
+                recovery: vec!["oz fetch".to_string(), "oz radar --base main".to_string()],
             });
         }
         None => None,
@@ -169,10 +164,7 @@ pub fn scan_radar(repo: &OzoneRepo, opts: &RadarOptions) -> Result<RadarReport> 
             let Some((_, branch_commit_id)) = resolve_branch_or_revision(&gix_repo, spec)? else {
                 return Err(OzError::InvalidUsage {
                     message: format!("branch or revision '{spec}' could not be resolved"),
-                    recovery: vec![
-                        "oz branch -a".to_string(),
-                        "oz fetch".to_string(),
-                    ],
+                    recovery: vec!["oz branch -a".to_string(), "oz fetch".to_string()],
                 });
             };
             scanned_branches.push(spec.to_string());
