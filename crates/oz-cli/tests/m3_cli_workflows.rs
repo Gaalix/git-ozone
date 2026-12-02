@@ -1396,7 +1396,7 @@ fn agent_setup_all_and_check_is_idempotent_and_non_destructive() {
     let pcj = pre_check.unwrap_json();
     assert_eq!(pcj["ok"], true);
     assert_eq!(pcj["data"]["check_only"], true);
-    assert_eq!(pcj["data"]["harnesses"].as_array().unwrap().len(), 5);
+    assert_eq!(pcj["data"]["harnesses"].as_array().unwrap().len(), 6);
     assert_ne!(pcj["data"]["created"].as_array().unwrap().len(), 0);
     assert!(!repo_dir.join(".claude/skills/oz/SKILL.md").exists());
 
@@ -1411,6 +1411,8 @@ fn agent_setup_all_and_check_is_idempotent_and_non_destructive() {
     assert!(repo_dir.join("AGENTS.md").is_file());
     assert!(repo_dir.join(".windsurf/rules/oz.md").is_file());
     assert!(repo_dir.join(".agent/skills/oz/SKILL.md").is_file());
+    assert!(repo_dir.join(".opencode/skills/oz/SKILL.md").is_file());
+    assert!(repo_dir.join(".opencode/plugins/ozone.js").is_file());
 
     let claude_settings: Value =
         serde_json::from_str(&fs::read_to_string(repo_dir.join(".claude/settings.json")).unwrap())
