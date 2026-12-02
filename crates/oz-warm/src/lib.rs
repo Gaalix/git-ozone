@@ -56,6 +56,8 @@ pub struct BaselineMetadata {
     pub file_mtimes_secs: BTreeMap<String, i64>,
     #[serde(default)]
     pub file_mtimes_nanos: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Portability report for a Rust Cargo `target/` directory across relocated `CoW` workspaces.

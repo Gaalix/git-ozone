@@ -1908,6 +1908,7 @@ fn check_and_repair_baselines(
         return Ok(0);
     }
 
+    let capture_active = any_baseline_capture_lock_active(&baselines_dir);
     let mut checked = 0usize;
     for item in fs::read_dir(&baselines_dir)? {
         let item = item?;
@@ -1916,7 +1917,40 @@ fn check_and_repair_baselines(
         let Some(id) = name.to_str() else {
             continue;
         };
-        if id.starts_with('.') || !path.is_dir() {
+        if id.starts_with('.') {
+            if !capture_active
+                && path.is_dir()
+                && (id.starts_with(".staging-") || id.starts_with(".removing-"))
+            {
+                let mut repaired = false;
+                let mut action = None;
+                if repair && fs::remove_dir_all(&path).is_ok() {
+                    repaired = true;
+                    let msg = format!(
+                        "removed orphaned baseline staging directory {}",
+                        path.display()
+                    );
+                    repaired_actions.push(msg.clone());
+                    action = Some(msg);
+                }
+                issues.push(FsckIssue {
+                    code: "orphaned_baseline_staging".to_string(),
+                    category: FsckCategory::Baseline,
+                    severity: FsckSeverity::Warning,
+                    message: format!(
+                        "orphaned baseline staging directory '{}' left by an interrupted capture/gc",
+                        path.display()
+                    ),
+                    path: Some(path.display().to_string()),
+                    op_id: None,
+                    repairable: true,
+                    repaired,
+                    action,
+                });
+            }
+            continue;
+        }
+        if !path.is_dir() {
             continue;
         }
         checked += 1;
@@ -1997,6 +2031,32 @@ fn check_and_repair_baselines(
     }
 
     Ok(checked)
+}
+
+fn any_baseline_capture_lock_active(baselines_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(baselines_dir) else {
+        return true;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if !s.starts_with(".capture-") || !s.ends_with(".lock") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => {
+                let _ = fs4::FileExt::unlock(&file);
+            }
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 fn dir_has_user_files(dir: &Path) -> bool {

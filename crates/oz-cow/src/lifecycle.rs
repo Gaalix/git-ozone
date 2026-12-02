@@ -245,6 +245,7 @@ pub fn spawn_workspace(
                 if res.source == BaselineSource::Captured {
                     let _ = gc_baselines(&repo.layout.ozone_dir, repo.config.max_baseline_gb);
                 }
+                warnings.extend(res.baseline.metadata.warnings.iter().cloned());
                 baseline_id = Some(res.baseline.metadata.commit_oid.clone());
                 baseline_dir = Some(res.baseline.root_dir.clone());
                 baseline_meta = Some(res.baseline.metadata);

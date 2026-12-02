@@ -452,6 +452,7 @@ fn lru_gc_evicts_least_recently_used_baselines_within_budget() {
             total_bytes: 4096,
             file_mtimes_secs: std::collections::BTreeMap::new(),
             file_mtimes_nanos: std::collections::BTreeMap::new(),
+            warnings: Vec::new(),
         };
         std::fs::write(
             bdir.join("metadata.json"),

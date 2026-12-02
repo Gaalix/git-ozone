@@ -114,18 +114,31 @@ pub fn capture_baseline(
         &mut file_mtimes_nanos,
     )?;
 
-    for target in &targets {
-        total_bytes += capture_warm_target(repo_root, &staging_root, target, reflink_supported)?;
+    let budget_bytes = gib_to_budget_bytes(config.max_baseline_gb);
+    let mut captured_targets = Vec::with_capacity(targets.len());
+    let mut warnings = Vec::new();
+    for target in targets {
+        let target_src = repo_root.join(&target.relative_path);
+        if budget_bytes > 0 && dir_exceeds_budget(&target_src, budget_bytes) {
+            warnings.push(format!(
+                "skipped warm baseline capture of '{}' (exceeds max_baseline_gb={:.1} GiB); clean stale build artifacts (e.g. `cargo clean`) or raise `max_baseline_gb` in `.ozone.toml`",
+                target.relative_path, config.max_baseline_gb
+            ));
+            continue;
+        }
+        total_bytes += capture_warm_target(repo_root, &staging_root, &target, reflink_supported)?;
+        captured_targets.push(target);
     }
 
     let created_at = Utc::now();
     let metadata = BaselineMetadata {
         commit_oid: commit_oid.to_string(),
         created_at,
-        targets,
+        targets: captured_targets,
         total_bytes,
         file_mtimes_secs,
         file_mtimes_nanos,
+        warnings,
     };
 
     let staging_meta_path = staging.path().join("metadata.json");
@@ -148,6 +161,25 @@ pub fn capture_baseline(
     };
     drop(lock_file);
     result
+}
+
+fn dir_exceeds_budget(root: &Path, budget_bytes: u64) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    let mut acc = 0u64;
+    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            acc = acc.saturating_add(meta.len());
+            if acc > budget_bytes {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn probe_reflink_once(dir: &Path) -> bool {
@@ -664,18 +696,26 @@ pub fn gc_baselines(ozone_dir: &Path, max_baseline_gb: f64) -> Result<GcReport> 
     }
 
     let budget_bytes = gib_to_budget_bytes(max_baseline_gb);
+    let capture_active = any_capture_lock_active(&baselines_dir);
 
     let mut entries = Vec::new();
+    let mut orphaned_temp_dirs = Vec::new();
     for entry in std::fs::read_dir(&baselines_dir)? {
         let entry = entry?;
         let file_name = entry.file_name();
         let Some(id) = file_name.to_str() else {
             continue;
         };
+        let path = entry.path();
         if id.starts_with('.') {
+            if !capture_active
+                && path.is_dir()
+                && (id.starts_with(".staging-") || id.starts_with(".removing-"))
+            {
+                orphaned_temp_dirs.push((id.to_string(), path));
+            }
             continue;
         }
-        let path = entry.path();
         if !path.is_dir() {
             continue;
         }
@@ -709,6 +749,14 @@ pub fn gc_baselines(ozone_dir: &Path, max_baseline_gb: f64) -> Result<GcReport> 
     let mut removed_baselines = Vec::new();
     let mut reclaimed_bytes = 0u64;
     let mut remaining_count = entries.len();
+
+    for (temp_id, temp_path) in orphaned_temp_dirs {
+        let bytes = directory_logical_bytes(&temp_path);
+        if std::fs::remove_dir_all(&temp_path).is_ok() {
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+            removed_baselines.push(temp_id);
+        }
+    }
 
     for entry in entries {
         if total_bytes <= budget_bytes {
@@ -888,6 +936,32 @@ fn set_symlink_mtime_secs_nanos(path: &Path, secs: i64, nanos: u32) -> Result<()
     Ok(())
 }
 
+fn any_capture_lock_active(baselines_dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(baselines_dir) else {
+        return true;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if !s.starts_with(".capture-") || !s.ends_with(".lock") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        match Fs4FileExt::try_lock(&file) {
+            Ok(()) => {
+                let _ = Fs4FileExt::unlock(&file);
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 fn gib_to_budget_bytes(max_baseline_gb: f64) -> u64 {
     const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     // Largest exact IEEE-754 `f64` value `<= u64::MAX` (`0xFFFF_FFFF_FFFF_F800`).
@@ -909,7 +983,78 @@ fn gib_to_budget_bytes(max_baseline_gb: f64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::gib_to_budget_bytes;
+    use super::{capture_baseline, gib_to_budget_bytes};
+    use oz_core::OzoneConfig;
+    use tempfile::TempDir;
+
+    #[test]
+    fn skips_oversized_warm_target_exceeding_max_baseline_gb_with_warning() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo_root = tmp.path().join("repo");
+        let ozone_dir = repo_root.join(".git/ozone");
+        std::fs::create_dir_all(repo_root.join("target")).expect("mkdir target");
+        std::fs::create_dir_all(&ozone_dir).expect("mkdir ozone");
+        std::fs::write(repo_root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
+            .expect("write Cargo.toml");
+        // Write 8 KiB inside target/ and cap max_baseline_gb to ~4 KiB.
+        std::fs::write(repo_root.join("target/big.bin"), vec![b'x'; 8192]).expect("write big.bin");
+
+        let cfg = OzoneConfig {
+            max_baseline_gb: 4096.0 / (1024.0 * 1024.0 * 1024.0),
+            ..Default::default()
+        };
+
+        let meta = capture_baseline(
+            &repo_root,
+            &ozone_dir,
+            "1111111111111111111111111111111111111111",
+            &cfg,
+        )
+        .expect("capture baseline");
+        assert!(meta.targets.is_empty());
+        assert_eq!(meta.warnings.len(), 1);
+        assert!(meta.warnings[0].contains("skipped warm baseline capture of 'target'"));
+        assert!(!ozone_dir
+            .join("baselines/1111111111111111111111111111111111111111/root/target")
+            .exists());
+    }
+
+    #[test]
+    fn gc_baselines_prunes_orphaned_staging_dirs_only_when_no_capture_lock_active() {
+        use super::{Fs4FileExt, OpenOptions, gc_baselines};
+        let tmp = TempDir::new().expect("tempdir");
+        let ozone_dir = tmp.path().join(".git/ozone");
+        let baselines_dir = ozone_dir.join("baselines");
+        let staging = baselines_dir.join(".staging-aborted");
+        std::fs::create_dir_all(&staging).expect("mkdir staging");
+        std::fs::write(staging.join("blob.bin"), vec![b'z'; 4096]).expect("write blob");
+
+        // While a capture lock is held, gc_baselines must NOT touch `.staging-*`.
+        let lock_path = baselines_dir.join(".capture-abc.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock");
+        Fs4FileExt::lock(&lock_file).expect("acquire capture lock");
+
+        let while_locked = gc_baselines(&ozone_dir, 20.0).expect("gc while locked");
+        assert!(staging.is_dir(), "active staging dir must be preserved");
+        assert!(while_locked.removed_baselines.is_empty());
+
+        drop(lock_file);
+
+        // Once no capture lock is held, orphaned `.staging-*` is pruned and bytes reclaimed.
+        let after_unlock = gc_baselines(&ozone_dir, 20.0).expect("gc after unlock");
+        assert!(!staging.exists(), "orphaned staging dir should be removed");
+        assert_eq!(
+            after_unlock.removed_baselines,
+            vec![".staging-aborted".to_string()]
+        );
+        assert!(after_unlock.reclaimed_bytes >= 4096);
+    }
 
     #[test]
     fn gib_to_budget_bytes_clamps_safely_across_edge_cases() {
