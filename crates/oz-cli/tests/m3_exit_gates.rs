@@ -2799,6 +2799,8 @@ fn gate3_e2e_agent_setup_mcp_stdio_notes_provenance_blame_and_undo() {
         ".windsurf/hooks.json",
         ".agent/skills/oz/SKILL.md",
         ".agent/hooks.json",
+        ".opencode/skills/oz/SKILL.md",
+        ".opencode/plugins/ozone.js",
     ];
     for rel in expected_harness_files {
         assert!(
