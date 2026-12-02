@@ -1042,7 +1042,7 @@ pub enum AgentCommand {
 
 #[derive(Debug, Args)]
 pub struct AgentSetupArgs {
-    /// Target agent harness(es): `claude-code`, `cursor`, `codex-cli`, `windsurf`, `antigravity`.
+    /// Target agent harness(es): `claude-code`, `cursor`, `codex-cli`, `windsurf`, `antigravity`, `opencode`.
     #[arg(
         long = "harness",
         value_name = "HARNESS",
@@ -1051,7 +1051,7 @@ pub struct AgentSetupArgs {
         action = clap::ArgAction::Append
     )]
     pub harnesses: Vec<String>,
-    /// Configure all 5 supported coding agent harnesses.
+    /// Configure all 6 supported coding agent harnesses.
     #[arg(long = "all")]
     pub all: bool,
     /// Check / dry-run mode: compute planned file changes without writing to disk.

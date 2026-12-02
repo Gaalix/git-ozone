@@ -200,7 +200,7 @@ fn non_destructive_hook_and_marker_updates_across_all_harnesses() {
     );
     assert!(report.updated.contains(&PathBuf::from(".agent/hooks.json")));
     assert!(report.updated.contains(&PathBuf::from("AGENTS.md")));
-    assert_eq!(report.harnesses.len(), 5);
+    assert_eq!(report.harnesses.len(), 6);
     for h in AgentHarness::ALL {
         let parsed: AgentHarness = h.as_str().parse().expect("FromStr roundtrip");
         assert_eq!(parsed, h);
@@ -245,10 +245,13 @@ fn progressive_disclosure_separates_compact_rules_from_comprehensive_skills() {
     let claude_skill = fs::read_to_string(dir.path().join(".claude/skills/oz/SKILL.md")).unwrap();
     let agy_skill = fs::read_to_string(dir.path().join(".agent/skills/oz/SKILL.md")).unwrap();
     let codex_skill = fs::read_to_string(dir.path().join(".codex/skills/oz/SKILL.md")).unwrap();
+    let opencode_skill =
+        fs::read_to_string(dir.path().join(".opencode/skills/oz/SKILL.md")).unwrap();
 
     // All on-demand SKILL.md files share the same comprehensive workflow template.
     assert_eq!(claude_skill, agy_skill);
     assert_eq!(claude_skill, codex_skill);
+    assert_eq!(claude_skill, opencode_skill);
 
     // Always-on rules must stay significantly more compact than the on-demand SKILL.md.
     assert!(
@@ -272,6 +275,7 @@ fn progressive_disclosure_separates_compact_rules_from_comprehensive_skills() {
             "oz -C <dir>",
             "oz status",
             "oz diff",
+            "oz grep",
             "untracked files automatically",
             "refs/notes/ai",
             "oz oplog",
@@ -283,6 +287,7 @@ fn progressive_disclosure_separates_compact_rules_from_comprehensive_skills() {
             "oz radar",
             "oz integrate",
             "oz resolve",
+            "oz pr create|edit",
             "oz git <cmd>",
             "--json",
             "--agent",

@@ -3,7 +3,7 @@
 
 //! `oz agent setup` harness auto-detection, idempotent `SKILL.md` / rule generation,
 //! and non-destructive `PostToolUse` / edit checkpoint hook merging across Claude Code,
-//! Cursor, Codex CLI, Windsurf, and Antigravity.
+//! Cursor, Codex CLI, Windsurf, Antigravity, and OpenCode.
 
 use crate::AgentHarness;
 use oz_core::{OzError, Result};
@@ -25,7 +25,7 @@ pub const OZ_CHECKPOINT_HOOK_CMD: &str = "oz checkpoint --quiet";
 pub struct AgentSetupOptions {
     /// Explicit `--harness` targets. When empty and `all` is `false`, harnesses are auto-detected.
     pub harnesses: Vec<AgentHarness>,
-    /// Configure all 5 supported harnesses regardless of auto-detection.
+    /// Configure all 6 supported harnesses regardless of auto-detection.
     pub all: bool,
     /// Check / dry-run mode (`--check` / `--dry-run`): compute file actions without writing to disk.
     pub check_only: bool,
@@ -68,7 +68,7 @@ impl AgentSetupOptions {
         }
     }
 
-    /// Creates options configuring all 5 supported harnesses.
+    /// Creates options configuring all 6 supported harnesses.
     #[must_use]
     pub fn all_harnesses() -> Self {
         Self {
@@ -148,6 +148,12 @@ pub(crate) fn detect_repo_harnesses(repo_root: &Path) -> Vec<AgentHarness> {
     if repo_root.join(".agent").exists() || repo_root.join(".gemini").exists() {
         set.insert(AgentHarness::Antigravity);
     }
+    if repo_root.join(".opencode").exists()
+        || repo_root.join("opencode.json").is_file()
+        || repo_root.join("opencode.jsonc").is_file()
+    {
+        set.insert(AgentHarness::OpenCode);
+    }
 
     ordered_harnesses(&set)
 }
@@ -181,13 +187,16 @@ pub(crate) fn detect_harnesses_with_context(
         if home.join(".gemini").join("antigravity").is_dir() || home.join(".agent").is_dir() {
             set.insert(AgentHarness::Antigravity);
         }
+        if home.join(".config").join("opencode").is_dir() || home.join(".opencode").is_dir() {
+            set.insert(AgentHarness::OpenCode);
+        }
     }
 
     ordered_harnesses(&set)
 }
 
 /// Detects harnesses from environment variables (`CLAUDECODE`, `CLAUDE_CODE_*`,
-/// `CURSOR_TRACE_ID`, `CODEX_*`, `WINDSURF_*`, `ANTIGRAVITY_*`).
+/// `CURSOR_TRACE_ID`, `CODEX_*`, `WINDSURF_*`, `ANTIGRAVITY_*`, `OPENCODE_*`).
 #[must_use]
 pub(crate) fn detect_env_harnesses(env_vars: &BTreeMap<String, String>) -> Vec<AgentHarness> {
     let mut set = BTreeSet::new();
@@ -212,6 +221,9 @@ pub(crate) fn detect_env_harnesses(env_vars: &BTreeMap<String, String>) -> Vec<A
     }
     if has_prefix_env(env_vars, "ANTIGRAVITY_") || has_nonempty_env(env_vars, "AGY_SESSION_ID") {
         set.insert(AgentHarness::Antigravity);
+    }
+    if has_nonempty_env(env_vars, "OPENCODE") || has_prefix_env(env_vars, "OPENCODE_") {
+        set.insert(AgentHarness::OpenCode);
     }
 
     ordered_harnesses(&set)
@@ -334,6 +346,30 @@ pub fn setup_agent_harnesses(
                     )?;
                 }
             }
+            AgentHarness::OpenCode => {
+                apply_exact_text_file(
+                    repo_root,
+                    Path::new(".opencode/skills/oz/SKILL.md"),
+                    &render_skill_markdown("oz"),
+                    opts.check_only,
+                    &mut dispositions,
+                )?;
+                apply_agents_md_section(
+                    repo_root,
+                    Path::new("AGENTS.md"),
+                    opts.check_only,
+                    &mut dispositions,
+                )?;
+                if opts.install_hooks {
+                    apply_exact_text_file(
+                        repo_root,
+                        Path::new(".opencode/plugins/ozone.js"),
+                        &render_opencode_plugin(),
+                        opts.check_only,
+                        &mut dispositions,
+                    )?;
+                }
+            }
         }
     }
 
@@ -425,27 +461,28 @@ fn has_prefix_env(env: &BTreeMap<String, String>, prefix: &str) -> bool {
 /// Compact, high-signal always-on rule body for `AGENTS.md`, Cursor `.mdc`, and Windsurf rules.
 ///
 /// Designed for progressive disclosure: keeps per-turn context lean with Ozone's core commit,
-/// undo, workspace, and integration primitives, `oz git` mutation fallback, global flags, and
-/// pointers to `SKILL.md` / `oz <cmd> --help`.
+/// grep, undo, workspace/radar/integration, and REST-backed PR primitives, `oz git` mutation
+/// fallback, global flags, and pointers to `SKILL.md` / `oz <cmd> --help`.
 #[must_use]
 pub(crate) fn render_ozone_rule_body() -> &'static str {
     "\
 # Ozone (`oz`) Guidelines
 
-Use `oz` for commits, isolated workspaces, `< 10 ms` undo, and multi-workspace integration in any Git repository. Read-only `git`, `rg`, and `gh` commands can run freely whenever convenient.
+Use `oz` for commits, rev-scoped search, isolated workspaces, `< 10 ms` undo, and multi-branch integration in any Git repository. Read-only `git`, `rg`, and `gh` commands can run freely whenever convenient.
 
 ## Core Primitives
-- **Inspect IDs:** `oz status [--hunks]` and `oz diff [targets]` emit deterministic file (`f1`) and hunk (`h1a`) IDs for targeted diffs and partial commits.
+- **Inspect & rev-scoped grep:** `oz status [--hunks]` and `oz diff [targets]` emit deterministic `f1`/`h1a` IDs; `oz grep <pat> [<rev>] [<paths...>]` runs fast Rust-regex search across the working tree or any commit SHA without checkout (ideal when `rg` is absent or verifying `<head-sha>`).
 - **Stage-free commits:** `oz commit -m \"...\" [--pick f1 h2a | --exclude f3 | --amend --no-edit | -S]` includes untracked files automatically (no `git add`) and preserves `Change-Id:` on `--amend`.
 - **Clean provenance:** AI attribution lives strictly in local `refs/notes/ai` git notes (never commit messages); inspect with `oz blame <path>`.
 - **MVCC undo & checkpoints:** `oz undo [--list | OP_ID | --steps N]` / `oz oplog [-n N]` / `oz redo` rewind mutations in `< 10 ms`. Never run destructive `git reset --hard` or `git checkout -- .`; run `oz checkpoint --quiet` before bulk shell scripts.
-- **Workspaces & integration:** `oz ws spawn|list|rm|gc`, `oz radar`, `oz integrate <ws...> --into main --verify \"<cmd>\"`, and `oz resolve` manage warm-cached CoW workspaces, overlap detection, and atomic verification merges.
+- **Workspaces, radar & integration:** `oz ws spawn|list|rm|gc`, `oz radar [--branches b1,b2 --against origin/main --fail-on-conflict]`, `oz integrate <ws|branch...> --into main [--dry-run | --verify \"<cmd>\"]`, and `oz resolve`.
+- **GitHub PRs & guardrails:** `oz pr create|edit|view|diff|comments|review` (pure REST PR edits avoid `gh pr edit` GraphQL failures) and `oz ci [--watch]`; configure `[guardrails] deny_message_patterns` in `.ozone.toml` or `~/.config/ozone/config.toml` to block forbidden commit/PR patterns automatically.
 
 ## Mutations & Global Flags
 - **Mutating Git fallback:** Use `oz git <cmd>` for non-native mutating Git commands so mutations stay OpLog-reversible (read-only `git`/`rg` need no wrapper).
 - **Global flags:** Pass top-level `oz -C <dir> <cmd>` (before the subcommand, or `--directory <dir>`) to target any repo; use `--json` (`oz.v1`), `--agent` / `OZ_AGENT=1`, and `--no-pager` / `-P`.
 
-For multi-step workflows (GitHub PR review/threads/stacks, `oz ci`, `oz sync`, `oz release`, rev-scoped `oz grep`, and `_integrate` conflict resolution), read the on-demand `oz` skill (`SKILL.md`) or run `oz <cmd> --help`.
+For multi-step workflows (stacked PRs, `oz sync`, `oz release`, `_integrate` conflict resolution, and `oz.v1` JSON schemas), read the on-demand `oz` skill (`SKILL.md`) or run `oz <cmd> --help`.
 "
 }
 
@@ -478,7 +515,7 @@ Ozone is a pure-Rust colocated Git client (`.git/ozone/`) with deterministic `[f
 - **Amending & SSH signing:**
   - `oz commit --amend [-m \"...\"] [--no-edit]` amends `HEAD` while preserving its `Change-Id:` trailer.
   - `oz commit -S` / `--sign` (or `--no-sign`, `--signing-key <key>`) signs with pure-Rust OpenSSH Ed25519 `SSHSIG` (`namespace = \"git\"`).
-- **Pre-commit guardrails:** Ozone automatically blocks suspected secrets, unresolved conflict markers, `> 50 MB` blobs, and workspace `--scope`/`--deny` violations. Override only when intentional: `--force` (content guardrails), `--allow-out-of-scope` (workspace scope/deny guardrails), `--allow-empty`, or `-n`/`--no-verify` (skip Git hooks).
+- **Pre-commit, pre-push & PR guardrails:** Ozone automatically blocks suspected secrets, unresolved conflict markers, `> 50 MB` blobs, workspace `--scope`/`--deny` violations, and configurable regex rules (`[guardrails] deny_message_patterns`, `deny_commit_message_patterns`, `deny_pr_body_patterns` in `.ozone.toml`, `.git/ozone/config.toml`, or global `~/.config/ozone/config.toml` — enforced on `oz commit`, outgoing `oz push` commits, and `oz pr create|edit|stack`). Override only when intentional: `--force` (content/message guardrails on commit), `--allow-out-of-scope` (workspace scope/deny guardrails), `--allow-empty`, or `-n`/`--no-verify` (skip Git hooks and pre-push message guardrails).
 - **Reversible restores:** `oz restore <path|f1> [--source <rev>] [--remove-untracked]` reverts dirty edits safely with OpLog undo.
 
 ## 3. OpLog Inspection, Checkpoints, Undo & Safe Git Fallback
@@ -495,9 +532,9 @@ Ozone is a pure-Rust colocated Git client (`.git/ozone/`) with deterministic `[f
   - List & health: `oz ws list [--json]` (shows branch, backend, mount health, dirty count, path).
   - Clean up: `oz ws rm <name> [--force] [--delete-branch]` and `oz ws gc [--max-gb N] [--target-branch main] [--dry-run]` (prunes merged/missing workspaces and LRU warm baselines).
 - **Radar, merge & atomic integration:**
-  - Check cross-workspace overlaps: `oz radar --json` (`--base main`, `--no-committed`).
+  - Check cross-workspace overlaps or N-way branch conflicts + `origin/main` drift in one command: `oz radar --json` (`--base main` / `--against origin/main`, `--branches b1,b2,b3`, `--no-committed`, `--fail-on-conflict`).
   - Merge into current branch (OpLog-reversible): `oz merge <rev>... [--no-ff|--ff-only] [-m \"...\"] [--verify \"<cmd>\"] [--continue|--abort]`.
-  - Integrate multiple workspaces atomically: `oz integrate <ws...> --into main --verify \"cargo test\"` (leaves `main` and agent workspaces untouched unless `--verify` passes).
+  - Integrate multiple workspaces/branches atomically (or simulate 100% in memory with `--dry-run`): `oz integrate <ws|branch...> --into main [--dry-run | --verify \"cargo test\"]` (leaves `main` and agent workspaces untouched unless `--verify` passes).
 - **Conflict resolution recipe (`../<repo>.oz/_integrate`):**
   1. On conflict, `oz integrate` / `oz merge` / `oz stack rebase` exits `1` (leaving target branches untouched) and materializes conflicts exclusively in `../<repo>.oz/_integrate` with deterministic IDs (`c1`, `c2`, ...).
   2. Resolve via CLI (`oz resolve c1 --take ours|theirs|base` or `oz resolve --all --take ours --continue`) or edit files directly in `../<repo>.oz/_integrate`.
@@ -577,6 +614,281 @@ fn render_agents_md_block() -> String {
     )
 }
 
+fn render_opencode_plugin() -> String {
+    "\
+// Managed by `oz agent setup --harness opencode` (OpenCode v2 plugin contract):
+// 1. Native worktree provider (`ctx.worktree.transform`): backs OpenCode worktrees
+//    with `oz ws spawn` (zero-byte CoW/FUSE3 + warm caches), `oz ws list`, and `oz ws rm`.
+// 2. Non-blocking, edit-only auto-checkpoint (`ctx.tool.hook(\"execute.after\")`):
+//    captures `< 10 ms` MVCC `oz checkpoint --quiet` in the background after file writes.
+import { execFile } from \"node:child_process\";
+import { existsSync } from \"node:fs\";
+import { homedir } from \"node:os\";
+import { basename, dirname, join } from \"node:path\";
+
+const EDIT_TOOLS = new Set([
+  \"edit\",
+  \"write\",
+  \"patch\",
+  \"multiedit\",
+  \"apply_patch\",
+]);
+
+function resolveOzBinary() {
+  if (process.env.OZ_BIN && existsSync(process.env.OZ_BIN)) {
+    return process.env.OZ_BIN;
+  }
+  const localBin = join(homedir(), \".local\", \"bin\", \"oz\");
+  if (existsSync(localBin)) {
+    return localBin;
+  }
+  return \"oz\";
+}
+
+function findGitDir(startDir) {
+  if (typeof startDir !== \"string\" || !startDir) return null;
+  let dir = startDir;
+  for (let i = 0; i < 16 && dir; i++) {
+    if (existsSync(join(dir, \".git\"))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function sanitizeWorkspaceName(rawName) {
+  const cleaned = String(rawName || \"\")
+    .replace(/[/\\\\\\0\\s]+/g, \"-\")
+    .replace(/^-+/, \"\")
+    .trim();
+  return cleaned || `oc-${Date.now().toString(36)}`;
+}
+
+function execOzJson(ozBin, args, { signal, timeout = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      ozBin,
+      args,
+      {
+        signal,
+        timeout,
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, OZ_AGENT: \"1\" },
+      },
+      (err, stdout, stderr) => {
+        const raw = (stdout || \"\").trim();
+        let parsed = null;
+        if (raw) {
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            parsed = null;
+          }
+        }
+        if (err) {
+          const msg =
+            parsed?.error?.message ||
+            (stderr || \"\").trim() ||
+            raw ||
+            err.message;
+          return reject(new Error(msg));
+        }
+        if (parsed && parsed.ok === false) {
+          return reject(new Error(parsed.error?.message || \"oz command failed\"));
+        }
+        resolve(parsed);
+      },
+    );
+  });
+}
+
+function resolveTargetDir(event, ctx) {
+  const filePath =
+    event?.args?.filePath ||
+    event?.args?.file_path ||
+    event?.args?.path ||
+    event?.input?.filePath ||
+    event?.input?.path ||
+    event?.result?.metadata?.filePath ||
+    event?.metadata?.filePath;
+  if (typeof filePath === \"string\" && filePath.length > 0) {
+    const dir = dirname(filePath);
+    if (existsSync(dir)) return dir;
+  }
+  const fallback =
+    event?.directory ||
+    ctx?.location?.directory ||
+    ctx?.directory ||
+    ctx?.worktree;
+  return typeof fallback === \"string\" && existsSync(fallback) ? fallback : null;
+}
+
+export default {
+  id: \"ozone\",
+  async setup(ctx) {
+    const ozBin = resolveOzBinary();
+    const projectDir =
+      ctx?.location?.project?.directory ||
+      ctx?.location?.directory ||
+      ctx?.directory;
+
+    if (
+      typeof ctx?.worktree?.transform === \"function\" &&
+      findGitDir(projectDir)
+    ) {
+      await ctx.worktree.transform((reg) => {
+        reg.add({
+          id: \"ozone\",
+          async list(sourceDir, opts) {
+            const dir =
+              typeof sourceDir === \"string\"
+                ? sourceDir
+                : sourceDir?.sourceDirectory || projectDir;
+            const repoRoot = findGitDir(dir);
+            if (!repoRoot) return [];
+            const res = await execOzJson(
+              ozBin,
+              [\"-C\", repoRoot, \"ws\", \"list\", \"--json\"],
+              { signal: opts?.signal, timeout: 10000 },
+            );
+            return (res?.data?.workspaces || [])
+              .map((w) => w?.worktree_path)
+              .filter((p) => typeof p === \"string\" && p.length > 0);
+          },
+          async create(input, opts) {
+            const sourceDir = input?.sourceDirectory || projectDir;
+            const repoRoot = findGitDir(sourceDir);
+            if (!repoRoot) {
+              throw new Error(`Not a Git repository: ${sourceDir}`);
+            }
+            const name = sanitizeWorkspaceName(
+              input?.name || basename(input?.directory || \"\"),
+            );
+            const spawnArgs = [
+              \"-C\",
+              repoRoot,
+              \"ws\",
+              \"spawn\",
+              name,
+              \"--json\",
+            ];
+            if (process.env.OZ_OPENCODE_NO_WARM === \"1\") {
+              spawnArgs.push(\"--no-warm\");
+            }
+            const res = await execOzJson(ozBin, spawnArgs, {
+              signal: opts?.signal,
+              timeout: 300000,
+            });
+            const worktreePath = res?.data?.worktree_path;
+            if (!worktreePath) {
+              throw new Error(
+                `oz ws spawn '${name}' did not return worktree_path`,
+              );
+            }
+            return { directory: worktreePath };
+          },
+          async remove(input, opts) {
+            const targetDir =
+              typeof input === \"string\" ? input : input?.directory;
+            const repoRoot =
+              findGitDir(input?.sourceDirectory || projectDir) ||
+              findGitDir(targetDir);
+            if (!repoRoot || !targetDir) return;
+
+            let wsName = null;
+            try {
+              const listRes = await execOzJson(
+                ozBin,
+                [\"-C\", repoRoot, \"ws\", \"list\", \"--json\"],
+                { signal: opts?.signal, timeout: 10000 },
+              );
+              const matched = (listRes?.data?.workspaces || []).find(
+                (w) => w?.worktree_path === targetDir,
+              );
+              wsName = matched?.name || null;
+            } catch {
+              wsName = null;
+            }
+            if (!wsName) {
+              wsName = sanitizeWorkspaceName(basename(targetDir));
+            }
+            const args = [\"-C\", repoRoot, \"ws\", \"rm\", wsName, \"--json\"];
+            if (input?.force) args.push(\"--force\");
+            await execOzJson(ozBin, args, {
+              signal: opts?.signal,
+              timeout: 30000,
+            });
+          },
+        });
+      });
+    }
+
+    const inFlight = new Set();
+    const queued = new Set();
+
+    const triggerCheckpoint = (targetDir) => {
+      const repoRoot = findGitDir(targetDir);
+      if (!repoRoot) return;
+      if (inFlight.has(repoRoot)) {
+        queued.add(repoRoot);
+        return;
+      }
+      inFlight.add(repoRoot);
+      const child = execFile(
+        ozBin,
+        [\"-C\", repoRoot, \"checkpoint\", \"--quiet\"],
+        {
+          timeout: 3000,
+          env: { ...process.env, OZ_AGENT: \"1\" },
+        },
+        () => {
+          inFlight.delete(repoRoot);
+          if (queued.delete(repoRoot)) {
+            triggerCheckpoint(repoRoot);
+          }
+        },
+      );
+      child.unref?.();
+    };
+
+    const handleAfter = (event) => {
+      const toolName = String(event?.tool || event?.name || \"\").toLowerCase();
+      if (!EDIT_TOOLS.has(toolName)) return;
+      const targetDir = resolveTargetDir(event, ctx);
+      if (!targetDir) return;
+      triggerCheckpoint(targetDir);
+    };
+
+    if (typeof ctx?.tool?.hook === \"function\") {
+      await ctx.tool.hook(\"execute.after\", handleAfter);
+    }
+    return {
+      \"tool.execute.after\": (input, output) => {
+        handleAfter({ ...input, metadata: output?.metadata });
+      },
+    };
+  },
+};
+"
+    .to_string()
+}
+
+fn record_disposition(
+    dispositions: &mut BTreeMap<PathBuf, FileDisposition>,
+    rel_path: &Path,
+    disp: FileDisposition,
+) {
+    let key = rel_path.to_path_buf();
+    match (dispositions.get(&key).copied(), disp) {
+        (Some(FileDisposition::Created), _) => {}
+        (Some(FileDisposition::Updated), FileDisposition::Unchanged) => {}
+        _ => {
+            dispositions.insert(key, disp);
+        }
+    }
+}
+
 fn apply_exact_text_file(
     repo_root: &Path,
     rel_path: &Path,
@@ -588,18 +900,18 @@ fn apply_exact_text_file(
     if full_path.is_file() {
         let existing = fs::read_to_string(&full_path)?;
         if existing == desired {
-            dispositions.insert(rel_path.to_path_buf(), FileDisposition::Unchanged);
+            record_disposition(dispositions, rel_path, FileDisposition::Unchanged);
             return Ok(());
         }
         if !check_only {
             write_atomic_text(&full_path, desired)?;
         }
-        dispositions.insert(rel_path.to_path_buf(), FileDisposition::Updated);
+        record_disposition(dispositions, rel_path, FileDisposition::Updated);
     } else {
         if !check_only {
             write_atomic_text(&full_path, desired)?;
         }
-        dispositions.insert(rel_path.to_path_buf(), FileDisposition::Created);
+        record_disposition(dispositions, rel_path, FileDisposition::Created);
     }
     Ok(())
 }
@@ -618,19 +930,19 @@ fn apply_agents_md_section(
         if !check_only {
             write_atomic_text(&full_path, &content)?;
         }
-        dispositions.insert(rel_path.to_path_buf(), FileDisposition::Created);
+        record_disposition(dispositions, rel_path, FileDisposition::Created);
         return Ok(());
     }
 
     let existing = fs::read_to_string(&full_path)?;
     let merged = merge_marked_markdown(&existing, &block);
     if merged == existing {
-        dispositions.insert(rel_path.to_path_buf(), FileDisposition::Unchanged);
+        record_disposition(dispositions, rel_path, FileDisposition::Unchanged);
     } else {
         if !check_only {
             write_atomic_text(&full_path, &merged)?;
         }
-        dispositions.insert(rel_path.to_path_buf(), FileDisposition::Updated);
+        record_disposition(dispositions, rel_path, FileDisposition::Updated);
     }
     Ok(())
 }
@@ -924,6 +1236,8 @@ mod tests {
             ".windsurf/hooks.json",
             ".agent/skills/oz/SKILL.md",
             ".agent/hooks.json",
+            ".opencode/skills/oz/SKILL.md",
+            ".opencode/plugins/ozone.js",
         ] {
             let full = dir.path().join(expected_rel);
             assert!(full.is_file(), "expected {expected_rel} to exist");
@@ -967,6 +1281,12 @@ mod tests {
         let agy_skill =
             fs::read_to_string(dir.path().join(".agent/skills/oz/SKILL.md")).expect("read agy");
         assert!(agy_skill.starts_with("---\nname: oz\ndescription:"));
+
+        let opencode_plugin = fs::read_to_string(dir.path().join(".opencode/plugins/ozone.js"))
+            .expect("read opencode plugin");
+        assert!(opencode_plugin.contains("worktree.transform"));
+        assert!(opencode_plugin.contains("tool.execute.after"));
+        assert!(opencode_plugin.contains("checkpoint"));
 
         // Second run must be 100% idempotent (zero created, zero updated, all unchanged).
         let second = setup_agent_harnesses(dir.path(), &opts).expect("second setup");
@@ -1059,6 +1379,7 @@ mod tests {
 
         fs::create_dir_all(repo.path().join(".cursor")).expect("mkdir .cursor");
         fs::create_dir_all(home.path().join(".windsurf")).expect("mkdir .windsurf");
+        fs::create_dir_all(home.path().join(".config/opencode")).expect("mkdir opencode");
 
         let mut env = BTreeMap::new();
         env.insert("CLAUDECODE".to_string(), "1".to_string());
@@ -1072,6 +1393,7 @@ mod tests {
                 AgentHarness::Cursor,
                 AgentHarness::Windsurf,
                 AgentHarness::Antigravity,
+                AgentHarness::OpenCode,
             ]
         );
     }

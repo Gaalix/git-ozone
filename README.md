@@ -125,7 +125,7 @@ Spawn isolated zero-byte CoW workspaces with warm caches and path guardrails, th
 
 ```bash
 # 1. Configure lean rules, lazy-loaded `oz` skill, & PostToolUse `oz checkpoint --quiet` hooks
-#    (auto-detects Claude Code, Cursor, Codex CLI, Windsurf, Antigravity)
+#    (auto-detects Claude Code, Cursor, Codex CLI, Windsurf, Antigravity, OpenCode)
 oz agent setup
 
 # 2. Spawn isolated workspaces with warm target/ / node_modules/ / .venv/
@@ -142,7 +142,7 @@ oz integrate agent-auth agent-billing --into main --verify "cargo test"
 oz blame crates/auth/src/token.rs
 ```
 
-**CLI + Hooks vs. MCP:** Shell-capable agent harnesses (Antigravity, Claude Code, Codex CLI, Cursor, Windsurf) should prefer the native `oz` CLI (`--json` / `--agent`) paired with `oz agent setup` (`PostToolUse` checkpoint hooks, lean always-on rules, and the lazy-loaded `oz` skill) to avoid tool-schema context overhead. Register `oz mcp` (`{"command": "oz", "args": ["mcp"]}`) primarily for locked-down or shell-less MCP environments that cannot invoke the CLI directly.
+**CLI + Hooks vs. MCP:** Shell-capable agent harnesses (Antigravity, Claude Code, Codex CLI, Cursor, OpenCode, Windsurf) should prefer the native `oz` CLI (`--json` / `--agent`) paired with `oz agent setup` (`PostToolUse` checkpoint hooks, lean always-on rules, and the lazy-loaded `oz` skill) to avoid tool-schema context overhead. Register `oz mcp` (`{"command": "oz", "args": ["mcp"]}`) primarily for locked-down or shell-less MCP environments that cannot invoke the CLI directly.
 
 ---
 
@@ -183,7 +183,7 @@ Ozone follows the **`uv` Playbook**: a clean primary CLI (`oz`) plus drop-in Git
 | `oz release <list\|view\|create\|edit>` | Manage and inspect GitHub Releases via REST (`-L/--limit`, `--latest`, `-t/--title`, `-n/--notes`, `-F/--notes-file`, `--generate-notes`, `--target`, `-d/--draft`, `-p/--prerelease`, `--publish`). |
 | `oz sync` | Fetch, fast-forward base, retarget stacked PRs, rebase downstream, GC merged workspaces, refresh warm baseline. |
 | `oz ci` | Inspect GitHub Check Runs & workflow runs (`--runs`, `--pr`, `--workflow <W> --rev <rev>`), watch CI (`--watch --json`) with clickable URLs, and drill into failing Actions job logs (`--job <id>`). |
-| `oz agent setup` | Install idempotent lean rules, lazy-loaded `oz` skill, and `oz checkpoint --quiet` hooks for 5 agent harnesses. |
+| `oz agent setup` | Install idempotent lean rules, lazy-loaded `oz` skill, and `oz checkpoint --quiet` hooks for 6 agent harnesses (Claude Code, Cursor, Codex CLI, Windsurf, Antigravity, OpenCode). |
 | `oz mcp` | Launch built-in JSON-RPC 2.0 stdio Model Context Protocol server (11 tools; primarily for locked-down or shell-less environments). |
 | `oz blame <PATH>` | Line-level human vs. AI (`refs/notes/ai`) authorship attribution. |
 | `oz gc` / `oz fsck` | Bounded `.git/ozone/oplog/` compaction (`--oplog-days`), integrity checks, and safe `--repair` for interrupted transactions. |

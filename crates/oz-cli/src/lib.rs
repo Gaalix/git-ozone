@@ -279,7 +279,7 @@ pub enum Commands {
     /// Manage and inspect GitHub Releases via REST (`list`, `view`, `create`, `edit`).
     #[command(subcommand)]
     Release(release::ReleaseCommand),
-    /// Configure coding agent harnesses (`setup` for Claude Code, Cursor, Codex CLI, Windsurf, Antigravity).
+    /// Configure coding agent harnesses (`setup` for Claude Code, Cursor, Codex CLI, Windsurf, Antigravity, OpenCode).
     #[command(subcommand)]
     Agent(AgentCommand),
     /// Launch built-in JSON-RPC 2.0 Model Context Protocol (`oz mcp`) stdio server.

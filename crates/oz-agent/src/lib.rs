@@ -41,19 +41,21 @@ pub enum AgentHarness {
     CodexCli,
     Windsurf,
     Antigravity,
+    OpenCode,
 }
 
 impl AgentHarness {
     /// All supported harnesses in canonical deterministic order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ClaudeCode,
         Self::Cursor,
         Self::CodexCli,
         Self::Windsurf,
         Self::Antigravity,
+        Self::OpenCode,
     ];
 
-    /// Canonical CLI slug (`claude-code`, `cursor`, `codex-cli`, `windsurf`, `antigravity`).
+    /// Canonical CLI slug (`claude-code`, `cursor`, `codex-cli`, `windsurf`, `antigravity`, `opencode`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -62,6 +64,7 @@ impl AgentHarness {
             Self::CodexCli => "codex-cli",
             Self::Windsurf => "windsurf",
             Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -74,6 +77,7 @@ impl AgentHarness {
             Self::CodexCli => "Codex CLI",
             Self::Windsurf => "Windsurf",
             Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
         }
     }
 }
@@ -95,9 +99,10 @@ impl FromStr for AgentHarness {
             "codex-cli" | "codex_cli" | "codex" => Ok(Self::CodexCli),
             "windsurf" | "codeium" => Ok(Self::Windsurf),
             "antigravity" | "agy" | "gemini" => Ok(Self::Antigravity),
+            "opencode" | "open-code" | "open_code" => Ok(Self::OpenCode),
             _ => Err(OzError::InvalidUsage {
                 message: format!(
-                    "unknown agent harness '{s}'; expected one of: claude-code, cursor, codex-cli, windsurf, antigravity"
+                    "unknown agent harness '{s}'; expected one of: claude-code, cursor, codex-cli, windsurf, antigravity, opencode"
                 ),
                 recovery: vec!["oz agent setup --help".to_string()],
             }),

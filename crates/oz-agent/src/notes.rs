@@ -135,6 +135,11 @@ pub(crate) fn detect_agent_session_from_map(
             .or_else(|| nonempty_env(env, "ANTIGRAVITY_TRAJECTORY_ID"))
             .or_else(|| nonempty_env(env, "AGY_SESSION_ID"));
         detected_model = nonempty_env(env, "ANTIGRAVITY_MODEL");
+    } else if is_truthy_or_set(env, "OPENCODE") || has_any_prefix(env, "OPENCODE_") {
+        detected_client = Some("opencode");
+        detected_session = nonempty_env(env, "OPENCODE_SESSION_ID")
+            .or_else(|| nonempty_env(env, "OPENCODE_SESSION"));
+        detected_model = nonempty_env(env, "OPENCODE_MODEL");
     } else if is_truthy_flag(env, "OZ_AGENT") {
         detected_client = Some("oz-agent");
     }
