@@ -9,7 +9,9 @@ use crate::attributes::{AttributeResolver, clean_blob_bytes};
 use crate::diff::{apply_selected_hunks, target_matches_file};
 use crate::error::{OzError, Result};
 use crate::git_config::GitConfig;
-use crate::guardrails::{GuardrailOptions, GuardrailTarget, check_guardrails};
+use crate::guardrails::{
+    GuardrailOptions, GuardrailTarget, check_commit_message_guardrails, check_guardrails,
+};
 use crate::hooks::{
     CommitHookEnv, run_commit_msg, run_post_commit, run_pre_commit, run_prepare_commit_msg,
 };
@@ -589,6 +591,8 @@ fn commit_changes_inner(
             recovery: vec!["Provide a non-empty message with `-m \"...\"`.".to_string()],
         });
     }
+
+    check_commit_message_guardrails(repo, "commit message", &raw_message, opts.force)?;
 
     let (final_message, change_id) = if let Some(ref head_info) = amended_head
         && find_existing_change_id(raw_message.trim_end_matches(['\r', '\n'])).is_none()

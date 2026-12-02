@@ -18,8 +18,8 @@ use gix::bstr::ByteSlice;
 use gix::hash::ObjectId;
 use oz_core::{
     ChangeKind, DiffHunk, DiffLine, DiffLineKind, DiffReport, FileChange, OzError, OzoneRepo,
-    Result, ShowBlobOptions, ShowBlobReport, file_id, filter_changes_by_targets_and_excludes,
-    hunk_id, is_binary_bytes, show_blob, slice_text_lines,
+    Result, ShowBlobOptions, ShowBlobReport, check_pr_content_guardrails, file_id,
+    filter_changes_by_targets_and_excludes, hunk_id, is_binary_bytes, show_blob, slice_text_lines,
 };
 use oz_integrate::{StackBranchStatus, stack_status};
 use oz_oplog::ActorInfo;
@@ -176,6 +176,7 @@ pub fn pr_create(
         .map_or(inferred_title, str::to_string);
 
     let raw_body = opts.body.clone().unwrap_or(inferred_body);
+    check_pr_content_guardrails(repo, Some(&title), Some(&raw_body))?;
     let body_with_change_id = attach_change_ids_to_body(&raw_body, &change_ids);
 
     let mut pushed = false;
@@ -350,6 +351,7 @@ pub fn pr_stack(
             .unwrap_or_else(|| root_base.clone());
         let (inferred_title, inferred_body, change_ids) =
             infer_title_body_and_change_ids(&gix_repo, &expected_base, &node.branch)?;
+        check_pr_content_guardrails(repo, Some(&inferred_title), Some(&inferred_body))?;
 
         if let Some(existing) = open_by_head.remove(&node.branch) {
             let existing_clean =
@@ -2362,6 +2364,8 @@ pub fn pr_edit(repo: &OzoneRepo, opts: &PrEditOptions) -> Result<PrEditOutcome> 
             recovery: vec![format!("oz pr edit {} --state closed", opts.number)],
         });
     }
+
+    check_pr_content_guardrails(repo, opts.title.as_deref(), opts.body.as_deref())?;
 
     let (client, owner, repo_name) = resolve_github_pr_client(
         repo,

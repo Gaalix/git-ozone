@@ -93,7 +93,7 @@ impl Default for WarmConfig {
     }
 }
 
-/// Pre-commit and workspace path guardrail settings.
+/// Pre-commit, pre-push, PR content, and workspace path guardrail settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardrailsConfig {
     /// Abort commits containing suspected secrets or unignored `.env` / private keys.
@@ -104,6 +104,15 @@ pub struct GuardrailsConfig {
     pub scope: Vec<String>,
     /// Default denied path glob patterns across the repository.
     pub deny: Vec<String>,
+    /// Regex patterns forbidden in BOTH commit messages and GitHub PR titles/bodies.
+    #[serde(default)]
+    pub deny_message_patterns: Vec<String>,
+    /// Regex patterns forbidden in commit messages (enforced on `oz commit` and outgoing `oz push` commits).
+    #[serde(default)]
+    pub deny_commit_message_patterns: Vec<String>,
+    /// Regex patterns forbidden in GitHub PR titles and bodies (enforced on `oz pr create|edit|stack`).
+    #[serde(default)]
+    pub deny_pr_body_patterns: Vec<String>,
 }
 
 impl Default for GuardrailsConfig {
@@ -113,8 +122,44 @@ impl Default for GuardrailsConfig {
             check_conflict_markers: true,
             scope: Vec::new(),
             deny: Vec::new(),
+            deny_message_patterns: Vec::new(),
+            deny_commit_message_patterns: Vec::new(),
+            deny_pr_body_patterns: Vec::new(),
         }
     }
+}
+
+impl GuardrailsConfig {
+    /// Effective forbidden regex patterns for commit messages (`deny_message_patterns` + `deny_commit_message_patterns`).
+    #[must_use]
+    pub fn effective_commit_message_patterns(&self) -> Vec<&str> {
+        dedup_pattern_slices(&[
+            self.deny_message_patterns.as_slice(),
+            self.deny_commit_message_patterns.as_slice(),
+        ])
+    }
+
+    /// Effective forbidden regex patterns for PR titles/bodies (`deny_message_patterns` + `deny_pr_body_patterns`).
+    #[must_use]
+    pub fn effective_pr_content_patterns(&self) -> Vec<&str> {
+        dedup_pattern_slices(&[
+            self.deny_message_patterns.as_slice(),
+            self.deny_pr_body_patterns.as_slice(),
+        ])
+    }
+}
+
+fn dedup_pattern_slices<'a>(lists: &[&'a [String]]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for list in lists {
+        for pat in *list {
+            let s = pat.as_str();
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
 }
 
 /// Daemon lifecycle settings for `oz-vfsd`.
@@ -199,6 +244,9 @@ struct PartialGuardrailsConfig {
     max_blob_mb: Option<u64>,
     scope: Option<Vec<String>>,
     deny: Option<Vec<String>>,
+    deny_message_patterns: Option<Vec<String>>,
+    deny_commit_message_patterns: Option<Vec<String>>,
+    deny_pr_body_patterns: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -244,11 +292,38 @@ where
 }
 
 impl OzoneConfig {
-    /// Loads configuration with precedence: `defaults < .ozone.toml < .git/ozone/config.toml`.
+    /// Resolves the optional user-global Ozone config path (`$XDG_CONFIG_HOME/ozone/config.toml`
+    /// or `$HOME/.config/ozone/config.toml` on Unix; `%APPDATA%\ozone\config.toml` on Windows).
+    /// Returns `None` when `OZ_NO_GLOBAL_CONFIG=1` is set.
+    #[must_use]
+    pub fn global_config_path() -> Option<PathBuf> {
+        if std::env::var("OZ_NO_GLOBAL_CONFIG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        {
+            return None;
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("ozone").join("config.toml"));
+        }
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(appdata).join("ozone").join("config.toml"));
+        }
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".config").join("ozone").join("config.toml"))
+    }
+
+    /// Loads configuration with precedence:
+    /// `defaults < ~/.config/ozone/config.toml < .ozone.toml < .git/ozone/config.toml`.
     pub fn load_for_repo(repo_root: &Path, ozone_dir: &Path) -> Result<Self> {
+        let global_cfg = Self::global_config_path().filter(|p| p.is_file());
         let repo_cfg = repo_root.join(".ozone.toml");
         let local_cfg = ozone_dir.join("config.toml");
-        Self::load_from_paths(
+        Self::load_from_paths_layered(
+            global_cfg.as_deref(),
             repo_cfg.is_file().then_some(repo_cfg.as_path()),
             local_cfg.is_file().then_some(local_cfg.as_path()),
         )
@@ -259,7 +334,20 @@ impl OzoneConfig {
         repo_config_path: Option<&Path>,
         local_config_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_from_paths_layered(None, repo_config_path, local_config_path)
+    }
+
+    /// Loads and layers optional user-global, repo-committed, and repo-local config files.
+    pub fn load_from_paths_layered(
+        global_config_path: Option<&Path>,
+        repo_config_path: Option<&Path>,
+        local_config_path: Option<&Path>,
+    ) -> Result<Self> {
         let mut cfg = Self::default();
+        if let Some(path) = global_config_path {
+            let content = std::fs::read_to_string(path)?;
+            cfg.apply_toml_str(&content, path)?;
+        }
         if let Some(path) = repo_config_path {
             let content = std::fs::read_to_string(path)?;
             cfg.apply_toml_str(&content, path)?;
@@ -268,7 +356,7 @@ impl OzoneConfig {
             let content = std::fs::read_to_string(path)?;
             cfg.apply_toml_str(&content, path)?;
         }
-        cfg.validate(local_config_path.or(repo_config_path))?;
+        cfg.validate(local_config_path.or(repo_config_path).or(global_config_path))?;
         Ok(cfg)
     }
 
@@ -342,6 +430,15 @@ impl OzoneConfig {
             if let Some(v) = guardrails.deny {
                 self.guardrails.deny = v;
             }
+            if let Some(v) = guardrails.deny_message_patterns {
+                self.guardrails.deny_message_patterns = v;
+            }
+            if let Some(v) = guardrails.deny_commit_message_patterns {
+                self.guardrails.deny_commit_message_patterns = v;
+            }
+            if let Some(v) = guardrails.deny_pr_body_patterns {
+                self.guardrails.deny_pr_body_patterns = v;
+            }
         }
         if let Some(backend) = layer.backend {
             self.backend = Some(backend);
@@ -411,6 +508,29 @@ impl OzoneConfig {
                         "invalid alias name '{key}': must be non-empty, not start with '-', and contain no whitespace"
                     ),
                 });
+            }
+        }
+        for (field, patterns) in [
+            (
+                "guardrails.deny_message_patterns",
+                &self.guardrails.deny_message_patterns,
+            ),
+            (
+                "guardrails.deny_commit_message_patterns",
+                &self.guardrails.deny_commit_message_patterns,
+            ),
+            (
+                "guardrails.deny_pr_body_patterns",
+                &self.guardrails.deny_pr_body_patterns,
+            ),
+        ] {
+            for pat in patterns {
+                if let Err(err) = regex_automata::meta::Regex::new(pat) {
+                    return Err(OzError::InvalidConfig {
+                        path: path.to_path_buf(),
+                        message: format!("invalid regex '{pat}' in {field}: {err}"),
+                    });
+                }
             }
         }
         Ok(())
@@ -682,5 +802,9 @@ lg = "log --oneline -n 5"
 
         assert!(OzoneConfig::parse_str("[aliases]\n\"-bad\" = \"status\"").is_err());
         assert!(OzoneConfig::parse_str("[aliases]\n\"bad name\" = \"status\"").is_err());
+        assert!(
+            OzoneConfig::parse_str("[guardrails]\ndeny_message_patterns = [\"[unclosed\"]")
+                .is_err()
+        );
     }
 }

@@ -83,8 +83,10 @@ pub use git_config::{
     ResolvedRemoteUrls,
 };
 pub use guardrails::{
-    GuardrailFinding, GuardrailKind, GuardrailOptions, GuardrailTarget, check_guardrails,
-    check_workspace_guardrails, inspect_guardrails, is_conflict_marker_line,
+    GuardrailFinding, GuardrailKind, GuardrailOptions, GuardrailTarget,
+    check_commit_message_guardrails, check_guardrails, check_pr_content_guardrails,
+    check_workspace_guardrails, inspect_commit_message_guardrails, inspect_guardrails,
+    inspect_pr_content_guardrails, is_conflict_marker_line,
 };
 pub use hooks::{HookRunOutcome, PrePushRefLine, run_pre_push};
 pub use repo::{

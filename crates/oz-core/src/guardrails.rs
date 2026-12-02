@@ -17,7 +17,7 @@ use std::path::Path;
 const ALLOWED_ENV_TEMPLATES: &[&str] =
     &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 
-/// Category of pre-commit guardrail violation.
+/// Category of pre-commit / pre-push / PR content guardrail violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardrailKind {
@@ -25,6 +25,8 @@ pub enum GuardrailKind {
     ConflictMarker,
     OversizedBlob,
     OutOfScope,
+    CommitMessage,
+    PrContent,
 }
 
 impl GuardrailKind {
@@ -36,6 +38,8 @@ impl GuardrailKind {
             Self::ConflictMarker => "conflict_marker",
             Self::OversizedBlob => "oversized_blob",
             Self::OutOfScope => "out_of_scope",
+            Self::CommitMessage => "commit_message",
+            Self::PrContent => "pr_content",
         }
     }
 }
@@ -314,6 +318,155 @@ pub fn check_workspace_guardrails(repo: &OzoneRepo, opts: &GuardrailOptions) -> 
     check_guardrails(repo, &borrowed, opts)
 }
 
+/// Inspects a commit message against configured `deny_message_patterns` and
+/// `deny_commit_message_patterns`, returning any matching findings.
+pub fn inspect_commit_message_guardrails(
+    repo: &OzoneRepo,
+    label: &str,
+    message: &str,
+) -> Result<Vec<GuardrailFinding>> {
+    let patterns = repo.config.guardrails.effective_commit_message_patterns();
+    inspect_text_against_patterns(GuardrailKind::CommitMessage, label, message, &patterns)
+}
+
+/// Validates a commit message against configured `deny_message_patterns` and
+/// `deny_commit_message_patterns`, returning [`OzError::GuardrailViolation`] on match unless `force` is `true`.
+pub fn check_commit_message_guardrails(
+    repo: &OzoneRepo,
+    label: &str,
+    message: &str,
+    force: bool,
+) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    let findings = inspect_commit_message_guardrails(repo, label, message)?;
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(build_text_guardrail_error(
+        GuardrailKind::CommitMessage,
+        &findings,
+        vec![
+            "Update the commit message to remove forbidden patterns and retry.".to_string(),
+            "Or override content guardrails intentionally with `oz commit --force -m \"...\"`."
+                .to_string(),
+        ],
+    ))
+}
+
+/// Inspects optional GitHub PR title and body text against configured `deny_message_patterns`
+/// and `deny_pr_body_patterns`.
+pub fn inspect_pr_content_guardrails(
+    repo: &OzoneRepo,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<Vec<GuardrailFinding>> {
+    let patterns = repo.config.guardrails.effective_pr_content_patterns();
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut findings = Vec::new();
+    if let Some(t) = title {
+        findings.extend(inspect_text_against_patterns(
+            GuardrailKind::PrContent,
+            "PR title",
+            t,
+            &patterns,
+        )?);
+    }
+    if let Some(b) = body {
+        findings.extend(inspect_text_against_patterns(
+            GuardrailKind::PrContent,
+            "PR body",
+            b,
+            &patterns,
+        )?);
+    }
+    Ok(findings)
+}
+
+/// Validates GitHub PR title and/or body against configured `deny_message_patterns` and
+/// `deny_pr_body_patterns`, returning [`OzError::GuardrailViolation`] on match.
+pub fn check_pr_content_guardrails(
+    repo: &OzoneRepo,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<()> {
+    let findings = inspect_pr_content_guardrails(repo, title, body)?;
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(build_text_guardrail_error(
+        GuardrailKind::PrContent,
+        &findings,
+        vec![
+            "Remove the forbidden pattern(s) from the PR title/body and retry.".to_string(),
+            "Inspect configured patterns under `[guardrails]` in `.ozone.toml`, `.git/ozone/config.toml`, or `~/.config/ozone/config.toml`.".to_string(),
+        ],
+    ))
+}
+
+fn inspect_text_against_patterns(
+    kind: GuardrailKind,
+    label: &str,
+    text: &str,
+    patterns: &[&str],
+) -> Result<Vec<GuardrailFinding>> {
+    if patterns.is_empty() || text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut compiled = Vec::with_capacity(patterns.len());
+    for &pat in patterns {
+        let re = regex_automata::meta::Regex::new(pat).map_err(|err| OzError::InvalidConfig {
+            path: std::path::PathBuf::from(".ozone.toml"),
+            message: format!("invalid guardrail regex '{pat}': {err}"),
+        })?;
+        compiled.push((pat, re));
+    }
+
+    let mut findings = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let line = raw_line.trim_end_matches('\r');
+        for (pat, re) in &compiled {
+            if re.is_match(line) {
+                findings.push(GuardrailFinding {
+                    kind,
+                    path: label.to_string(),
+                    rule: (*pat).to_string(),
+                    line: Some(line_no),
+                    message: format!("{label} matched forbidden pattern '{pat}' at line {line_no}"),
+                });
+            }
+        }
+    }
+    Ok(findings)
+}
+
+fn build_text_guardrail_error(
+    kind: GuardrailKind,
+    findings: &[GuardrailFinding],
+    recovery: Vec<String>,
+) -> OzError {
+    let summary = findings
+        .iter()
+        .take(5)
+        .map(|f| f.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let extra = if findings.len() > 5 {
+        format!(" (+{} more)", findings.len() - 5)
+    } else {
+        String::new()
+    };
+    OzError::GuardrailViolation {
+        kind: kind.as_str().to_string(),
+        message: format!("{summary}{extra}"),
+        recovery,
+    }
+}
+
 /// Returns `true` if `rel_path` has filename `.env` or `.env.*` other than allowed templates.
 #[must_use]
 pub(crate) fn is_unignored_env_filename(rel_path: &str) -> bool {
@@ -460,5 +613,63 @@ mod tests {
         assert!(is_conflict_marker_line("======="));
         assert!(is_conflict_marker_line(">>>>>>> feat/other"));
         assert!(!is_conflict_marker_line("======= divider"));
+    }
+
+    #[test]
+    fn enforces_commit_message_and_pr_content_regex_guardrails() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(tmp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        fs::write(
+            tmp.path().join(".ozone.toml"),
+            r#"
+[guardrails]
+deny_message_patterns = ["—", "–", "(?i)co-authored-by:"]
+deny_commit_message_patterns = ["(?i)^wip\\b"]
+deny_pr_body_patterns = ["(?i)generated with"]
+"#,
+        )
+        .expect("write .ozone.toml");
+
+        let repo = OzoneRepo::discover(Some(tmp.path())).expect("discover repo");
+
+        // Clean commit & PR pass
+        check_commit_message_guardrails(&repo, "commit message", "feat: clean summary", false)
+            .expect("clean commit message");
+        check_pr_content_guardrails(&repo, Some("Refactor outbound"), Some("Clean body"))
+            .expect("clean PR content");
+
+        // Em-dash and Co-Authored-By rejected on commit
+        let err = check_commit_message_guardrails(
+            &repo,
+            "commit message",
+            "feat: fix — dash\n\nCo-Authored-By: Bot <bot@example.com>",
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "guardrail_violation");
+        assert!(err.to_string().contains("line 1"));
+        assert!(err.to_string().contains("line 3"));
+
+        // --force overrides commit message guardrail
+        check_commit_message_guardrails(&repo, "commit message", "WIP: temp — dash", true)
+            .expect("force bypasses commit message guardrail");
+
+        // PR title/body guardrails catch shared and PR-specific patterns
+        let pr_err = check_pr_content_guardrails(
+            &repo,
+            Some("feat: clean title"),
+            Some("Summary – details\nGenerated with AI"),
+        )
+        .unwrap_err();
+        assert_eq!(pr_err.error_code(), "guardrail_violation");
+        assert!(pr_err.to_string().contains("PR body"));
     }
 }

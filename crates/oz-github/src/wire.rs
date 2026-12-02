@@ -24,7 +24,7 @@ use gix_transport::client::{Capabilities, MessageKind, TransportWithoutIO, Write
 use gix_transport::{Protocol, Service};
 use oz_core::{
     ConflictEntry, GitConfig, OzError, OzoneLayout, OzoneRepo, PrePushRefLine, Result,
-    normalize_lexical, run_pre_push,
+    inspect_commit_message_guardrails, normalize_lexical, run_pre_push,
 };
 use oz_cow::materialize::materialize_tree_from_odb;
 use oz_oplog::{
@@ -1083,6 +1083,26 @@ fn push_refs_blocking(
         }
     }
 
+    // 3a. Enforce configured `[guardrails]` commit message regex patterns across all outgoing commits
+    // BEFORE running pre-push hooks or generating packfiles (unless --no-verify).
+    if !no_verify && !repo.config.guardrails.effective_commit_message_patterns().is_empty() {
+        let wanted: Vec<ObjectId> = push_specs
+            .iter()
+            .filter(|s| !s.is_delete && !s.new_oid.is_null())
+            .map(|s| s.new_oid)
+            .collect();
+        let remote_known: Vec<ObjectId> = advertised_tips.values().copied().collect();
+        if let Err(err) = check_outgoing_commit_message_guardrails(
+            repo,
+            &gix_repo,
+            &wanted,
+            &remote_known,
+        ) {
+            send_graceful_flush(&mut transport);
+            return Err(err);
+        }
+    }
+
     // 3b. Run `pre-push` hook BEFORE generating packfile or mutating remote refs (unless --no-verify).
     if !no_verify {
         let pre_push_lines: Vec<PrePushRefLine> = push_specs
@@ -1734,6 +1754,140 @@ fn collect_known_object_closure(
     }
 
     known
+}
+
+fn check_outgoing_commit_message_guardrails(
+    repo: &OzoneRepo,
+    gix_repo: &gix::Repository,
+    wanted_tips: &[ObjectId],
+    remote_known: &[ObjectId],
+) -> Result<()> {
+    if wanted_tips.is_empty() {
+        return Ok(());
+    }
+
+    let mut known_commits = HashSet::new();
+    let mut known_queue = VecDeque::new();
+    let mut buf = Vec::new();
+    for &tip in remote_known {
+        if tip.is_null() {
+            continue;
+        }
+        let Ok(Some(obj)) = gix_repo.objects.try_find(&tip, &mut buf) else {
+            continue;
+        };
+        match obj.kind {
+            ObjectKind::Commit => {
+                if known_commits.insert(tip) {
+                    known_queue.push_back(tip);
+                }
+            }
+            ObjectKind::Tag => {
+                if let Some(tag_ref) = obj.try_into_tag_iter() {
+                    for tok in tag_ref.flatten() {
+                        if let gix::objs::tag::ref_iter::Token::Target { id } = tok
+                            && known_commits.insert(id)
+                        {
+                            known_queue.push_back(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut walked = 0usize;
+    while let Some(cid) = known_queue.pop_front() {
+        if walked >= 4096 {
+            break;
+        }
+        walked += 1;
+        let Ok(commit) = gix_repo.find_commit(cid) else {
+            continue;
+        };
+        for pid in commit.parent_ids() {
+            let pid = pid.detach();
+            if known_commits.insert(pid) {
+                known_queue.push_back(pid);
+            }
+        }
+    }
+
+    let mut visited = known_commits;
+    let mut outgoing_queue = VecDeque::new();
+    for &tip in wanted_tips {
+        if tip.is_null() || visited.contains(&tip) {
+            continue;
+        }
+        let Ok(Some(obj)) = gix_repo.objects.try_find(&tip, &mut buf) else {
+            continue;
+        };
+        match obj.kind {
+            ObjectKind::Commit => {
+                if visited.insert(tip) {
+                    outgoing_queue.push_back(tip);
+                }
+            }
+            ObjectKind::Tag => {
+                if let Some(tag_ref) = obj.try_into_tag_iter() {
+                    for tok in tag_ref.flatten() {
+                        if let gix::objs::tag::ref_iter::Token::Target { id } = tok
+                            && visited.insert(id)
+                        {
+                            outgoing_queue.push_back(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut findings = Vec::new();
+    while let Some(cid) = outgoing_queue.pop_front() {
+        let Ok(commit) = gix_repo.find_commit(cid) else {
+            continue;
+        };
+        let hex = cid.to_hex().to_string();
+        let short = &hex[..hex.len().min(12)];
+        let msg = String::from_utf8_lossy(commit.message_raw_sloppy());
+        findings.extend(inspect_commit_message_guardrails(
+            repo,
+            &format!("commit {short}"),
+            &msg,
+        )?);
+        for pid in commit.parent_ids() {
+            let pid = pid.detach();
+            if visited.insert(pid) && gix_repo.find_commit(pid).is_ok() {
+                outgoing_queue.push_back(pid);
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+
+    let summary = findings
+        .iter()
+        .take(5)
+        .map(|f| f.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let extra = if findings.len() > 5 {
+        format!(" (+{} more)", findings.len() - 5)
+    } else {
+        String::new()
+    };
+    Err(OzError::GuardrailViolation {
+        kind: "commit_message".to_string(),
+        message: format!("{summary}{extra}"),
+        recovery: vec![
+            "Rewrite the offending outgoing commit message(s) (e.g. `oz commit --amend -m \"...\"`) and retry `oz push`.".to_string(),
+            "Or bypass pre-push guardrails intentionally with `oz push --no-verify`.".to_string(),
+        ],
+    })
 }
 
 fn collect_missing_push_objects(

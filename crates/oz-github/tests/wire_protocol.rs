@@ -931,3 +931,58 @@ fn cleartext_non_loopback_http_with_credentials_fails_closed_with_guardrail() {
     .unwrap_err();
     assert_guardrail(push_err);
 }
+
+#[test]
+fn push_blocks_outgoing_commits_matching_deny_message_patterns() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bare_dir = tmp.path().join("remote.git");
+    std::fs::create_dir_all(&bare_dir).expect("mkdir bare");
+    run_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+
+    let repo_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir work");
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test"]);
+    run_git(&repo_dir, &["config", "user.email", "test@ozone.dev"]);
+    run_git(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            bare_dir.to_str().expect("utf8 path"),
+        ],
+    );
+
+    // Seed initial commit and push cleanly
+    std::fs::write(repo_dir.join("README.md"), "init\n").expect("write");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "chore: init"]);
+    run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+    // Enable message guardrail in .ozone.toml
+    std::fs::write(
+        repo_dir.join(".ozone.toml"),
+        "[guardrails]\ndeny_message_patterns = [\"—\", \"(?i)co-authored-by:\"]\n",
+    )
+    .expect("write .ozone.toml");
+
+    // Create an offending commit via raw `git commit` (bypassing oz commit)
+    std::fs::write(repo_dir.join("README.md"), "v2\n").expect("write v2");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "feat: bad — dash"]);
+
+    let oz = OzoneRepo::discover(Some(&repo_dir)).expect("discover");
+    let err = push_refs(
+        &oz,
+        &PushOptions {
+            remote: Some("origin".to_string()),
+            refspecs: vec!["main".to_string()],
+            ..Default::default()
+        },
+        test_actor(),
+    )
+    .unwrap_err();
+    assert_eq!(err.error_code(), "guardrail_violation");
+    assert!(err.to_string().contains("forbidden pattern '—'"));
+}
