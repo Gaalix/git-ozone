@@ -251,12 +251,18 @@ pub struct SetupArgs {
 
 #[derive(Debug, Args)]
 pub struct RadarArgs {
-    /// Base branch or revision to project workspace edits onto (defaults to active repo branch or `main`).
-    #[arg(long, value_name = "REV")]
+    /// Base branch or revision to project edits onto (e.g. `origin/main`, `main`; defaults to active repo branch or `main`).
+    #[arg(long, alias = "against", value_name = "REV")]
     pub base: Option<String>,
+    /// Arbitrary branches, remote refs, or revisions to check N-way against `--base`/`--against` (comma-separated or repeated).
+    #[arg(long = "branches", alias = "branch", value_delimiter = ',', value_name = "REV")]
+    pub branches: Vec<String>,
     /// Exclude branch-diverged commits and scan only uncommitted working-tree edits.
     #[arg(long)]
     pub no_committed: bool,
+    /// Exit with status `1` (`conflict`) when any overlapping-hunk collision is detected.
+    #[arg(long)]
+    pub fail_on_conflict: bool,
 }
 
 #[derive(Debug, Args)]
@@ -293,12 +299,15 @@ pub struct MergeArgs {
 pub struct IntegrateArgs {
     /// Workspace or branch names to integrate in order.
     pub sources: Vec<String>,
-    /// Target branch to integrate into (defaults to `main`).
+    /// Target branch or revision to integrate into (defaults to `main`; remote refs like `origin/main` allowed with `--dry-run`).
     #[arg(long, value_name = "BRANCH")]
     pub into: Option<String>,
     /// Verification shell command executed inside `../<repo>.oz/_integrate` before advancing the target branch.
     #[arg(long, value_name = "CMD")]
     pub verify: Option<String>,
+    /// Simulate the N-way merge 100% in memory without mutating refs, worktrees, `_integrate/`, or `OpLog`.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Override `--scope` and `--deny` path guardrails.
     #[arg(long)]
     pub allow_out_of_scope: bool,
@@ -2266,11 +2275,19 @@ pub(crate) fn wrap_stack_rebase_envelope(
 }
 
 pub(crate) fn print_integrate_human(outcome: &IntegrateOutcome) {
+    let prefix = if outcome.dry_run { "[dry-run] " } else { "" };
     if outcome.merged_sources.is_empty() {
         println!(
-            "Already up to date on {} ({})",
+            "{prefix}Already up to date on {} ({})",
             outcome.into_branch,
             &outcome.commit_oid[..outcome.commit_oid.len().min(12)]
+        );
+    } else if outcome.dry_run {
+        println!(
+            "{prefix}Clean N-way merge of [{}] into {} (tree {}, no refs/files modified)",
+            outcome.merged_sources.join(", "),
+            outcome.into_branch,
+            &outcome.tree_oid[..outcome.tree_oid.len().min(12)]
         );
     } else {
         println!(
@@ -2319,6 +2336,7 @@ pub(crate) fn handle_radar(
             base_branch: args.base.clone(),
             include_committed: !args.no_committed,
             workspaces: Vec::new(),
+            branches: args.branches.clone(),
         };
         let report = scan_radar(&repo, &opts)?;
         Ok(Envelope::success(report)
@@ -2327,36 +2345,91 @@ pub(crate) fn handle_radar(
             .with_head_oid(repo.head_oid))
     })();
 
-    render_command_result(mode, res, |env| {
-        let d = &env.data;
-        println!(
-            "Radar base={} ({} workspace(s) scanned)",
-            d.base_branch,
-            d.scanned_workspaces.len()
-        );
-        if d.collisions.is_empty() {
-            println!("no collisions detected");
-            return;
-        }
-        for item in &d.collisions {
-            let sev = match item.severity {
-                CollisionSeverity::OverlappingHunks => "overlapping_hunks",
-                CollisionSeverity::SameFileDifferentLines => "same_file_different_lines",
-                CollisionSeverity::OutOfScope => "out_of_scope",
-            };
-            let spans: Vec<String> = item
-                .workspaces
+    match res {
+        Ok(mut env) => {
+            let overlapping_count = env
+                .data
+                .collisions
                 .iter()
-                .map(|w| format!("{}:{}", w.ws, w.lines))
-                .collect();
-            println!(
-                "  [{sev}] {}  ({}) -> {}",
-                item.path,
-                spans.join(", "),
-                item.suggested_action
-            );
+                .filter(|c| c.severity == CollisionSeverity::OverlappingHunks)
+                .count();
+            let exit_code = if args.fail_on_conflict && overlapping_count > 0 {
+                env.ok = false;
+                env.error = Some(EnvelopeError {
+                    code: "conflict".to_string(),
+                    exit_code: ExitCode::ConflictOrCheckFail.as_i32(),
+                    message: format!(
+                        "{overlapping_count} overlapping hunk collision(s) detected against {}",
+                        env.data.base_branch
+                    ),
+                });
+                ExitCode::ConflictOrCheckFail
+            } else {
+                ExitCode::Success
+            };
+
+            if mode.json {
+                print_json_envelope(&env);
+            } else {
+                let d = &env.data;
+                if d.scanned_branches.is_empty() {
+                    println!(
+                        "Radar base={} ({} workspace(s) scanned)",
+                        d.base_branch,
+                        d.scanned_workspaces.len()
+                    );
+                } else if d.scanned_workspaces.is_empty() {
+                    println!(
+                        "Radar base={} ({} branch(es) scanned: {})",
+                        d.base_branch,
+                        d.scanned_branches.len(),
+                        d.scanned_branches.join(", ")
+                    );
+                } else {
+                    println!(
+                        "Radar base={} ({} workspace(s), {} branch(es) scanned)",
+                        d.base_branch,
+                        d.scanned_workspaces.len(),
+                        d.scanned_branches.len()
+                    );
+                }
+                if d.collisions.is_empty() {
+                    println!("no collisions detected");
+                }
+                for item in &d.collisions {
+                    let sev = match item.severity {
+                        CollisionSeverity::OverlappingHunks => "overlapping_hunks",
+                        CollisionSeverity::SameFileDifferentLines => "same_file_different_lines",
+                        CollisionSeverity::OutOfScope => "out_of_scope",
+                    };
+                    let spans: Vec<String> = item
+                        .workspaces
+                        .iter()
+                        .map(|w| format!("{}:{}", w.ws, w.lines))
+                        .collect();
+                    println!(
+                        "  [{sev}] {}  ({}) -> {}",
+                        item.path,
+                        spans.join(", "),
+                        item.suggested_action
+                    );
+                }
+            }
+            exit_code
         }
-    })
+        Err(err) => {
+            if mode.json {
+                let env = Envelope::from_error(&err);
+                print_json_envelope(&env);
+            } else {
+                eprintln!("error: {err}");
+                for cmd in err.recovery_commands() {
+                    eprintln!("  hint: {cmd}");
+                }
+            }
+            err.exit_code()
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2389,6 +2462,15 @@ pub(crate) fn handle_integrate(
                 recovery: vec![
                     "oz integrate --continue".to_string(),
                     "oz integrate --abort".to_string(),
+                ],
+            });
+        }
+        if args.dry_run && (args.continue_session || args.abort) {
+            return Err(OzError::InvalidUsage {
+                message: "cannot combine `--dry-run` with `--continue` or `--abort`".to_string(),
+                recovery: vec![
+                    "oz integrate <ws-or-branch>... --into origin/main --dry-run --json"
+                        .to_string(),
                 ],
             });
         }
@@ -2429,6 +2511,7 @@ pub(crate) fn handle_integrate(
             force: args.force,
             message: args.message.clone(),
             fast_forward: MergeFastForwardMode::NoFf,
+            dry_run: args.dry_run,
         };
         let outcome = integrate(&repo, &opts, actor)?;
         let wrapped = wrap_integrate_envelope(outcome, repo.workspace);
@@ -2516,6 +2599,7 @@ pub(crate) fn handle_merge(
             force: args.force,
             message: args.message.clone(),
             fast_forward,
+            dry_run: false,
         };
         let outcome = integrate(&repo, &opts, actor)?;
         let wrapped = wrap_integrate_envelope(outcome, repo.workspace);

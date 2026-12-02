@@ -3316,6 +3316,7 @@ pub(crate) fn handle_git_merge(parsed: &ParsedGitGlobals) -> ExitCode {
                 force,
                 message,
                 fast_forward: oz_integrate::MergeFastForwardMode::NoFf,
+                dry_run: false,
             };
             let res = integrate(&repo, &opts, actor)
                 .map(|out| wrap_integrate_envelope(out, repo.workspace.clone()));

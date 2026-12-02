@@ -902,6 +902,7 @@ impl McpSessionSnapshot {
                 base_branch: args.base,
                 include_committed: args.include_committed.unwrap_or(true),
                 workspaces: args.workspaces,
+                branches: Vec::new(),
             },
         )?;
 

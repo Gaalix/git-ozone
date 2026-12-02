@@ -1754,3 +1754,180 @@ mod tests {
             .contains("15")
     );
 }
+
+#[test]
+fn radar_branches_detects_nway_overlaps_and_origin_main_drift() {
+    let base_lines = (1..=60).fold(String::new(), |mut acc, i| {
+        let _ = writeln!(acc, "line {i}");
+        acc
+    });
+    let (_tmp, repo_root, repo) = init_test_repo(&[
+        ("src/LineItem.ts", &base_lines),
+        ("src/shared.ts", &base_lines),
+        ("src/clean.ts", &base_lines),
+    ]);
+
+    // Simulate PR1 branching from initial main and editing LineItem.ts:20 and shared.ts:10
+    run_git(&repo_root, &["checkout", "-b", "pr1"]);
+    let mut pr1_item: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    pr1_item[19] = "pr1 edited line 20\n".to_string();
+    fs::write(repo_root.join("src/LineItem.ts"), pr1_item.concat()).unwrap();
+    let mut pr1_shared: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    pr1_shared[9] = "pr1 edited shared 10\n".to_string();
+    fs::write(repo_root.join("src/shared.ts"), pr1_shared.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "pr1 changes"]);
+
+    // Simulate PR2 branching from initial main and colliding on shared.ts:10, clean on clean.ts:5
+    run_git(&repo_root, &["checkout", "main"]);
+    run_git(&repo_root, &["checkout", "-b", "pr2"]);
+    let mut pr2_shared: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    pr2_shared[9] = "pr2 edited shared 10\n".to_string();
+    fs::write(repo_root.join("src/shared.ts"), pr2_shared.concat()).unwrap();
+    let mut pr2_clean: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    pr2_clean[4] = "pr2 edited clean 5\n".to_string();
+    fs::write(repo_root.join("src/clean.ts"), pr2_clean.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "pr2 changes"]);
+
+    // Simulate PR3 branching from initial main and editing non-overlapping clean.ts:55
+    run_git(&repo_root, &["checkout", "main"]);
+    run_git(&repo_root, &["checkout", "-b", "pr3"]);
+    let mut pr3_clean: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    pr3_clean[54] = "pr3 edited clean 55\n".to_string();
+    fs::write(repo_root.join("src/clean.ts"), pr3_clean.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "pr3 changes"]);
+
+    // Now advance main (and simulate remote tracking ref `origin/main`) with a mid-run edit on LineItem.ts:20
+    run_git(&repo_root, &["checkout", "main"]);
+    let mut upstream_item: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    upstream_item[19] = "upstream PR #3430 edited line 20\n".to_string();
+    fs::write(repo_root.join("src/LineItem.ts"), upstream_item.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "upstream #3430"]);
+    let main_oid = run_git(&repo_root, &["rev-parse", "HEAD"]);
+    run_git(
+        &repo_root,
+        &["update-ref", "refs/remotes/origin/main", &main_oid],
+    );
+
+    let report = scan_radar(
+        &repo,
+        &RadarOptions {
+            base_branch: Some("origin/main".to_string()),
+            include_committed: true,
+            workspaces: Vec::new(),
+            branches: vec!["pr1".to_string(), "pr2".to_string(), "pr3".to_string()],
+        },
+    )
+    .expect("scan_radar across branches against origin/main");
+
+    assert_eq!(report.base_branch, "origin/main");
+    assert_eq!(report.base_commit.as_deref(), Some(main_oid.as_str()));
+    assert_eq!(report.scanned_branches, vec!["pr1", "pr2", "pr3"]);
+    assert_eq!(report.collisions.len(), 3);
+
+    // Both overlapping collisions sort before same_file_different_lines:
+    let line_item = report
+        .collisions
+        .iter()
+        .find(|c| c.path == "src/LineItem.ts")
+        .expect("LineItem.ts drift conflict");
+    assert_eq!(line_item.severity, CollisionSeverity::OverlappingHunks);
+    let item_participants: Vec<&str> = line_item.workspaces.iter().map(|w| w.ws.as_str()).collect();
+    assert!(item_participants.contains(&"origin/main"));
+    assert!(item_participants.contains(&"pr1"));
+
+    let shared = report
+        .collisions
+        .iter()
+        .find(|c| c.path == "src/shared.ts")
+        .expect("shared.ts branch-vs-branch conflict");
+    assert_eq!(shared.severity, CollisionSeverity::OverlappingHunks);
+    let shared_participants: Vec<&str> = shared.workspaces.iter().map(|w| w.ws.as_str()).collect();
+    assert_eq!(shared_participants, vec!["pr1", "pr2"]);
+
+    let clean = report
+        .collisions
+        .iter()
+        .find(|c| c.path == "src/clean.ts")
+        .expect("clean.ts non-overlapping edit");
+    assert_eq!(clean.severity, CollisionSeverity::SameFileDifferentLines);
+}
+
+#[test]
+fn integrate_dry_run_checks_nway_branches_against_remote_ref_without_mutations() {
+    let base_lines = (1..=40).fold(String::new(), |mut acc, i| {
+        let _ = writeln!(acc, "line {i}");
+        acc
+    });
+    let (_tmp, repo_root, repo) = init_test_repo(&[("app.ts", &base_lines)]);
+    let main_oid = run_git(&repo_root, &["rev-parse", "HEAD"]);
+    run_git(
+        &repo_root,
+        &["update-ref", "refs/remotes/origin/main", &main_oid],
+    );
+
+    // Non-overlapping branches b1 & b2
+    run_git(&repo_root, &["checkout", "-b", "b1"]);
+    let mut b1: Vec<String> = (1..=40).map(|i| format!("line {i}\n")).collect();
+    b1[1] = "b1 line 2\n".to_string();
+    fs::write(repo_root.join("app.ts"), b1.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "b1"]);
+
+    run_git(&repo_root, &["checkout", "main"]);
+    run_git(&repo_root, &["checkout", "-b", "b2"]);
+    let mut b2: Vec<String> = (1..=40).map(|i| format!("line {i}\n")).collect();
+    b2[35] = "b2 line 36\n".to_string();
+    fs::write(repo_root.join("app.ts"), b2.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "b2"]);
+
+    // Conflicting branch b3 overlapping b1 on line 2
+    run_git(&repo_root, &["checkout", "main"]);
+    run_git(&repo_root, &["checkout", "-b", "b3"]);
+    let mut b3: Vec<String> = (1..=40).map(|i| format!("line {i}\n")).collect();
+    b3[1] = "b3 CONFLICT line 2\n".to_string();
+    fs::write(repo_root.join("app.ts"), b3.concat()).unwrap();
+    run_git(&repo_root, &["add", "."]);
+    run_git(&repo_root, &["commit", "-m", "b3"]);
+    run_git(&repo_root, &["checkout", "main"]);
+
+    // Clean dry-run against remote ref `origin/main`
+    let clean = integrate(
+        &repo,
+        &IntegrateOptions {
+            sources: vec!["b1".to_string(), "b2".to_string()],
+            into: Some("origin/main".to_string()),
+            dry_run: true,
+            ..Default::default()
+        },
+        agent_actor(None),
+    )
+    .expect("clean dry-run integrate");
+    assert!(clean.dry_run);
+    assert!(!clean.main_worktree_synced);
+    assert!(clean.op_id.is_none());
+    assert_eq!(clean.merged_sources, vec!["b1", "b2"]);
+    assert_eq!(run_git(&repo_root, &["rev-parse", "main"]), main_oid);
+    assert_eq!(run_git(&repo_root, &["rev-parse", "origin/main"]), main_oid);
+    assert!(active_session(&repo).unwrap().is_none());
+
+    // Conflicting dry-run returns OzError::Conflict without creating session or `_integrate`
+    let err = integrate(
+        &repo,
+        &IntegrateOptions {
+            sources: vec!["b1".to_string(), "b3".to_string()],
+            into: Some("origin/main".to_string()),
+            dry_run: true,
+            ..Default::default()
+        },
+        agent_actor(None),
+    )
+    .unwrap_err();
+    assert_eq!(err.error_code(), "conflict");
+    assert!(active_session(&repo).unwrap().is_none());
+    assert_eq!(run_git(&repo_root, &["rev-parse", "main"]), main_oid);
+}

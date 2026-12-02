@@ -50,7 +50,7 @@ pub enum MergeFastForwardMode {
 pub struct IntegrateOptions {
     /// Workspace names or branch names to integrate, in order.
     pub sources: Vec<String>,
-    /// Target branch to integrate into (defaults to `"main"`).
+    /// Target branch or revision to integrate into (defaults to `"main"`).
     pub into: Option<String>,
     /// Verification shell command executed inside `../<repo>.oz/_integrate` before advancing target ref.
     pub verify_cmd: Option<String>,
@@ -62,6 +62,8 @@ pub struct IntegrateOptions {
     pub message: Option<String>,
     /// Fast-forward handling (`NoFf` default for `oz integrate`; `AllowFf` / `FfOnly` for `oz merge`).
     pub fast_forward: MergeFastForwardMode,
+    /// Simulate the N-way merge 100% in memory without mutating refs, worktrees, `_integrate/`, or `OpLog`.
+    pub dry_run: bool,
 }
 
 /// Summary returned after [`integrate`] or [`continue_integration`] succeeds.
@@ -76,6 +78,8 @@ pub struct IntegrateOutcome {
     pub already_integrated: Vec<String>,
     #[serde(default)]
     pub fast_forwarded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub op_id: Option<String>,
     pub main_worktree_synced: bool,
@@ -98,26 +102,33 @@ pub fn integrate(
     }
 
     let main_repo = resolve_main_repo(repo)?;
-    main_repo.layout.ensure_initialized()?;
+    if !opts.dry_run {
+        main_repo.layout.ensure_initialized()?;
 
-    if let Some(existing) = load_session(&main_repo)? {
-        return Err(OzError::InvalidUsage {
-            message: format!(
-                "an unresolved {:?} conflict session is already active at {}",
-                existing.mode,
-                existing.sandbox_path.display()
-            ),
-            recovery: vec![
-                "oz resolve --all --take ours --continue".to_string(),
-                "oz integrate --continue".to_string(),
-                "oz integrate --abort".to_string(),
-            ],
-        });
+        if let Some(existing) = load_session(&main_repo)? {
+            return Err(OzError::InvalidUsage {
+                message: format!(
+                    "an unresolved {:?} conflict session is already active at {}",
+                    existing.mode,
+                    existing.sandbox_path.display()
+                ),
+                recovery: vec![
+                    "oz resolve --all --take ours --continue".to_string(),
+                    "oz integrate --continue".to_string(),
+                    "oz integrate --abort".to_string(),
+                ],
+            });
+        }
     }
 
     let gix_repo = open_gix_with_fallback(&main_repo.repo_root)?;
     let into_branch = normalize_branch_short(opts.into.as_deref().unwrap_or("main")).to_string();
-    let Some((_, original_into_oid)) = resolve_local_branch(&gix_repo, &into_branch)? else {
+    let resolved_target = if opts.dry_run {
+        resolve_branch_or_revision(&gix_repo, &into_branch)?
+    } else {
+        resolve_local_branch(&gix_repo, &into_branch)?
+    };
+    let Some((_, original_into_oid)) = resolved_target else {
         return Err(OzError::InvalidUsage {
             message: format!("target branch '{into_branch}' does not exist"),
             recovery: vec![format!(
@@ -139,6 +150,7 @@ pub fn integrate(
         force: opts.force,
         message: opts.message.clone(),
         fast_forward: opts.fast_forward,
+        dry_run: opts.dry_run,
     };
 
     run_merge_pipeline(
@@ -218,6 +230,7 @@ pub fn continue_integration_with_verify(
         force: state.force,
         message: state.message.clone(),
         fast_forward: MergeFastForwardMode::NoFf,
+        dry_run: false,
     };
 
     run_merge_pipeline(
@@ -243,6 +256,7 @@ struct IntegrateExecutionCtx {
     force: bool,
     message: Option<String>,
     fast_forward: MergeFastForwardMode,
+    dry_run: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,6 +329,27 @@ fn run_merge_pipeline(
                 &outcome.tree_merge.conflicts,
                 merged_tree_id,
             )?;
+
+            if ctx.dry_run {
+                return Err(OzError::Conflict {
+                    message: format!(
+                        "{} merge conflict(s) dry-run integrating '{}' into '{}' (no files or refs modified)",
+                        conflict_entries.len(),
+                        src.name,
+                        ctx.into_branch,
+                    ),
+                    conflicts: conflict_entries,
+                    recovery: vec![format!(
+                        "oz radar --branches {} --against {} --json",
+                        sources
+                            .iter()
+                            .map(|s| s.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        ctx.into_branch
+                    )],
+                });
+            }
 
             let sandbox_dir = integrate_sandbox_path(main_repo)?;
             materialize_integrate_sandbox(
@@ -393,7 +428,9 @@ fn run_merge_pipeline(
     }
 
     if merged_sources.is_empty() {
-        let _ = cleanup_session_and_sandbox(main_repo, existing_sandbox.map(|(p, _)| p));
+        if !ctx.dry_run {
+            let _ = cleanup_session_and_sandbox(main_repo, existing_sandbox.map(|(p, _)| p));
+        }
         return Ok(IntegrateOutcome {
             into_branch: ctx.into_branch.clone(),
             previous_oid: ctx.original_into_oid.to_hex().to_string(),
@@ -402,12 +439,28 @@ fn run_merge_pipeline(
             merged_sources,
             already_integrated,
             fast_forwarded: false,
+            dry_run: ctx.dry_run,
             op_id: None,
             main_worktree_synced: false,
         });
     }
 
     let fast_forwarded = all_fast_forwarded && existing_sandbox.is_none();
+    if ctx.dry_run {
+        let final_tree_id = commit_tree_id(gix_repo, current_tip_oid)?;
+        return Ok(IntegrateOutcome {
+            into_branch: ctx.into_branch.clone(),
+            previous_oid: ctx.original_into_oid.to_hex().to_string(),
+            commit_oid: current_tip_oid.to_hex().to_string(),
+            tree_oid: final_tree_id.to_hex().to_string(),
+            merged_sources,
+            already_integrated,
+            fast_forwarded,
+            dry_run: true,
+            op_id: None,
+            main_worktree_synced: false,
+        });
+    }
     finalize_integration(
         caller_repo,
         main_repo,
@@ -704,6 +757,7 @@ fn finalize_integration(
         merged_sources,
         already_integrated,
         fast_forwarded,
+        dry_run: false,
         op_id: Some(op_entry.op_id),
         main_worktree_synced: main_on_into || caller_is_plain_linked_wt,
     })

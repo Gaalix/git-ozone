@@ -6,8 +6,9 @@
 
 use crate::guardrails::CombinedScopePolicy;
 use crate::sandbox::{
-    collect_tree_leaf_map, commit_tree_id, merge_base_tree_id, normalize_branch_short,
-    open_gix_with_fallback, parse_oid, resolve_local_branch, resolve_main_repo,
+    collect_tree_leaf_map, commit_tree_id, find_merge_base_commit, merge_base_tree_id,
+    normalize_branch_short, open_gix_with_fallback, parse_oid, resolve_branch_or_revision,
+    resolve_local_branch, resolve_main_repo,
 };
 use crate::{CollisionReportItem, CollisionSeverity, WorkspaceLineSpan};
 use gix::diff::blob::{Algorithm, Diff, Hunk, InternedInput, sources};
@@ -24,12 +25,15 @@ use std::ops::Range;
 /// Options controlling [`scan_radar`].
 #[derive(Debug, Clone)]
 pub struct RadarOptions {
-    /// Base branch to project workspace edits onto (defaults to active repo branch or `"main"`).
+    /// Base branch or revision to project edits onto (defaults to active repo branch or `"main"`).
     pub base_branch: Option<String>,
     /// Include branch-diverged commits in addition to uncommitted working-tree edits (default `true`).
     pub include_committed: bool,
-    /// Optional subset of workspace names to scan (empty = all active workspaces).
+    /// Optional subset of workspace names to scan (empty = all active workspaces, unless `branches` is non-empty).
     pub workspaces: Vec<String>,
+    /// Optional arbitrary branches, remote refs, or revisions to scan N-way against `base_branch`
+    /// (also checks base-branch drift when `base_branch` has advanced past a branch's merge-base).
+    pub branches: Vec<String>,
 }
 
 impl Default for RadarOptions {
@@ -38,6 +42,7 @@ impl Default for RadarOptions {
             base_branch: None,
             include_committed: true,
             workspaces: Vec::new(),
+            branches: Vec::new(),
         }
     }
 }
@@ -49,6 +54,8 @@ pub struct RadarReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
     pub scanned_workspaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scanned_branches: Vec<String>,
     pub collisions: Vec<CollisionReportItem>,
 }
 
@@ -72,47 +79,120 @@ struct WorkspaceFileEdit {
     out_of_scope: bool,
 }
 
-/// Scans all active workspaces (`oz_cow::list_workspaces`), combining uncommitted dirty
-/// working-tree edits (`oz_core::compute_status`) and (by default) branch-diverged commits
-/// projected onto `base_branch` coordinates via `gix::diff::blob`, returning deterministic collisions.
+/// Scans active workspaces (`oz_cow::list_workspaces`) or explicit `--branches` revisions,
+/// projecting edits onto `base_branch` coordinates via `gix::diff::blob` and returning
+/// deterministic collisions (including N-way branch overlaps and base-branch drift conflicts).
 pub fn scan_radar(repo: &OzoneRepo, opts: &RadarOptions) -> Result<RadarReport> {
     let main_repo = resolve_main_repo(repo)?;
     let gix_repo = open_gix_with_fallback(&main_repo.repo_root)?;
 
     let base_branch =
         resolve_radar_base_branch(repo, &main_repo, &gix_repo, opts.base_branch.as_deref());
-    let base_commit_id = resolve_local_branch(&gix_repo, &base_branch)?.map(|(_, id)| id);
+    let base_commit_id = match resolve_branch_or_revision(&gix_repo, &base_branch)? {
+        Some((_, id)) => Some(id),
+        None if opts.base_branch.is_some() => {
+            return Err(OzError::InvalidUsage {
+                message: format!(
+                    "base revision '{base_branch}' could not be resolved to a commit"
+                ),
+                recovery: vec![
+                    "oz fetch".to_string(),
+                    "oz radar --base main".to_string(),
+                ],
+            });
+        }
+        None => None,
+    };
     let base_tree_id = match base_commit_id {
         Some(cid) => commit_tree_id(&gix_repo, cid)?,
         None => gix_repo.empty_tree().id().detach(),
     };
     let base_leaves = collect_tree_leaf_map(&gix_repo, base_tree_id)?;
 
-    let mut summaries = list_workspaces(&main_repo)?;
-    if !opts.workspaces.is_empty() {
-        let filter: BTreeSet<&str> = opts.workspaces.iter().map(String::as_str).collect();
-        summaries.retain(|ws| filter.contains(ws.state.name.as_str()));
-    }
-
-    let mut scanned_workspaces = Vec::with_capacity(summaries.len());
+    let all_summaries = list_workspaces(&main_repo)?;
+    let mut scanned_workspaces = Vec::new();
+    let mut scanned_branches = Vec::new();
     let mut by_path: BTreeMap<String, Vec<WorkspaceFileEdit>> = BTreeMap::new();
 
-    for summary in &summaries {
-        let ws = &summary.state;
-        scanned_workspaces.push(ws.name.clone());
+    if opts.branches.is_empty() {
+        let mut summaries = all_summaries;
+        if !opts.workspaces.is_empty() {
+            let filter: BTreeSet<&str> = opts.workspaces.iter().map(String::as_str).collect();
+            summaries.retain(|ws| filter.contains(ws.state.name.as_str()));
+        }
 
-        let edits = collect_workspace_edits(
-            &main_repo,
-            &gix_repo,
-            ws,
-            summary.branch_head_oid.as_deref(),
-            base_commit_id,
-            &base_leaves,
-            opts.include_committed,
-        )?;
+        scanned_workspaces.reserve(summaries.len());
+        for summary in &summaries {
+            let ws = &summary.state;
+            scanned_workspaces.push(ws.name.clone());
 
-        for (path, edit) in edits {
-            by_path.entry(path).or_default().push(edit);
+            let edits = collect_workspace_edits(
+                &main_repo,
+                &gix_repo,
+                ws,
+                summary.branch_head_oid.as_deref(),
+                base_commit_id,
+                &base_leaves,
+                opts.include_committed,
+            )?;
+
+            for (path, edit) in edits {
+                by_path.entry(path).or_default().push(edit);
+            }
+        }
+    } else {
+        let mut seen_specs = BTreeSet::new();
+        for raw_spec in &opts.branches {
+            let spec = raw_spec.trim();
+            if spec.is_empty() || !seen_specs.insert(spec.to_string()) {
+                continue;
+            }
+
+            if let Some(summary) = all_summaries.iter().find(|s| s.state.name == spec) {
+                let ws = &summary.state;
+                scanned_workspaces.push(ws.name.clone());
+                let edits = collect_workspace_edits(
+                    &main_repo,
+                    &gix_repo,
+                    ws,
+                    summary.branch_head_oid.as_deref(),
+                    base_commit_id,
+                    &base_leaves,
+                    opts.include_committed,
+                )?;
+                for (path, edit) in edits {
+                    by_path.entry(path).or_default().push(edit);
+                }
+                continue;
+            }
+
+            let Some((_, branch_commit_id)) = resolve_branch_or_revision(&gix_repo, spec)? else {
+                return Err(OzError::InvalidUsage {
+                    message: format!("branch or revision '{spec}' could not be resolved"),
+                    recovery: vec![
+                        "oz branch -a".to_string(),
+                        "oz fetch".to_string(),
+                    ],
+                });
+            };
+            scanned_branches.push(spec.to_string());
+
+            let (branch_edits, base_drift_edits) = collect_branch_edits_with_base_drift(
+                &main_repo,
+                &gix_repo,
+                spec,
+                branch_commit_id,
+                &base_branch,
+                base_commit_id,
+                &base_leaves,
+            )?;
+
+            for (path, edit) in branch_edits {
+                by_path.entry(path).or_default().push(edit);
+            }
+            for (path, drift_edit) in base_drift_edits {
+                merge_synthetic_base_edit(by_path.entry(path).or_default(), drift_edit);
+            }
         }
     }
 
@@ -134,6 +214,7 @@ pub fn scan_radar(repo: &OzoneRepo, opts: &RadarOptions) -> Result<RadarReport> 
         base_branch,
         base_commit: base_commit_id.map(|id| id.to_hex().to_string()),
         scanned_workspaces,
+        scanned_branches,
         collisions,
     })
 }
@@ -300,6 +381,124 @@ fn collect_workspace_edits(
     }
 
     Ok(out)
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_branch_edits_with_base_drift(
+    main_repo: &OzoneRepo,
+    gix_repo: &gix::Repository,
+    branch_label: &str,
+    branch_commit_id: ObjectId,
+    base_label: &str,
+    base_commit_id: Option<ObjectId>,
+    base_leaves: &BTreeMap<String, (ObjectId, gix::object::tree::EntryMode)>,
+) -> Result<(
+    Vec<(String, WorkspaceFileEdit)>,
+    Vec<(String, WorkspaceFileEdit)>,
+)> {
+    let branch_tree_id = commit_tree_id(gix_repo, branch_commit_id)?;
+    let fork_commit_id = match base_commit_id {
+        Some(b_cid) => find_merge_base_commit(gix_repo, b_cid, branch_commit_id)?,
+        None => None,
+    };
+    let fork_tree_id = match fork_commit_id {
+        Some(fcid) => commit_tree_id(gix_repo, fcid)?,
+        None => gix_repo.empty_tree().id().detach(),
+    };
+
+    if fork_tree_id == branch_tree_id {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let fork_leaves = collect_tree_leaf_map(gix_repo, fork_tree_id)?;
+    let branch_leaves = collect_tree_leaf_map(gix_repo, branch_tree_id)?;
+
+    let mut touched_paths = BTreeSet::new();
+    for (path, fork_val) in &fork_leaves {
+        if branch_leaves.get(path) != Some(fork_val) {
+            touched_paths.insert(path.clone());
+        }
+    }
+    for (path, head_val) in &branch_leaves {
+        if fork_leaves.get(path) != Some(head_val) {
+            touched_paths.insert(path.clone());
+        }
+    }
+
+    if touched_paths.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let scope_policy = CombinedScopePolicy::from_repo_and_workspace(main_repo, None)?;
+    let base_has_drifted = base_commit_id.is_some() && fork_commit_id != base_commit_id;
+    let mut branch_out = Vec::new();
+    let mut base_drift_out = Vec::new();
+
+    for path in touched_paths {
+        let fork_bytes = match fork_leaves.get(&path) {
+            Some((oid, _)) => Some(read_blob_bytes(gix_repo, *oid)?),
+            None => None,
+        };
+        let branch_bytes = match branch_leaves.get(&path) {
+            Some((oid, _)) => Some(read_blob_bytes(gix_repo, *oid)?),
+            None => None,
+        };
+        if fork_bytes == branch_bytes {
+            continue;
+        }
+
+        let base_bytes = match base_leaves.get(&path) {
+            Some((oid, _)) => Some(read_blob_bytes(gix_repo, *oid)?),
+            None => None,
+        };
+        let out_of_scope = scope_policy.is_out_of_scope(&path);
+
+        let branch_edit = build_workspace_file_edit(
+            branch_label,
+            gix_repo.object_hash(),
+            fork_bytes.as_deref(),
+            branch_bytes.as_deref(),
+            base_bytes.as_deref(),
+            out_of_scope,
+        );
+
+        if base_has_drifted && fork_bytes != base_bytes && branch_bytes != base_bytes {
+            let base_edit = build_workspace_file_edit(
+                base_label,
+                gix_repo.object_hash(),
+                fork_bytes.as_deref(),
+                base_bytes.as_deref(),
+                base_bytes.as_deref(),
+                false,
+            );
+            if edits_overlap(&branch_edit, &base_edit) {
+                base_drift_out.push((path.clone(), base_edit));
+            }
+        }
+
+        branch_out.push((path, branch_edit));
+    }
+
+    Ok((branch_out, base_drift_out))
+}
+
+fn merge_synthetic_base_edit(entries: &mut Vec<WorkspaceFileEdit>, incoming: WorkspaceFileEdit) {
+    if let Some(existing) = entries.iter_mut().find(|e| e.ws == incoming.ws) {
+        existing.spans.extend(incoming.spans);
+        existing
+            .spans
+            .sort_by_key(|s| (s.disp_start, s.disp_end, s.start_0, s.end_0));
+        existing.is_binary |= incoming.is_binary;
+        existing.is_new_file |= incoming.is_new_file;
+        existing.is_deleted |= incoming.is_deleted;
+        if existing.is_binary {
+            existing.lines = "binary".to_string();
+        } else if !existing.spans.is_empty() {
+            existing.lines = format_projected_spans(&existing.spans);
+        }
+    } else {
+        entries.push(incoming);
+    }
 }
 
 fn read_leaf_bytes(
